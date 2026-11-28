@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext is allowed so the webhook can be a plain-HTTP endpoint on your own private network.
+     Prefer https. The local API itself is plain HTTP; keep it on 127.0.0.1 or a private interface. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

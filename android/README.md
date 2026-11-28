@@ -1,0 +1,112 @@
+# wacr-android: on-phone mode
+
+An Android app that runs **on the phone itself** and controls the real WhatsApp app, with **no adb and no
+root**. It is the on-phone twin of the adb tools in the parent folder: same command names, same JSON.
+
+- **Inbound:** a `NotificationListenerService` catches WhatsApp and WhatsApp Business message
+  notifications, drops repeats, and POSTs them to your webhook in the wacdp daemon shape
+  (`{"event":"unread","chats":[{"who","preview","unread","muted"}]}`). Posts sit in a small on-disk
+  queue and are retried with backoff (15 s doubling, max 1 h, 30 attempts, 500 items).
+- **Quick reply:** through the notification's own reply box (RemoteInput), like a smartwatch does.
+- **Outbound:** an `AccessibilityService` opens a chat with `whatsapp://send?phone=…&text=…`, taps Send,
+  and reads the sent / delivered / read tick from `com.whatsapp:id/status`. PDFs go through
+  `ACTION_SEND` to WhatsApp with the chat's jid, then Send is tapped.
+- **Local HTTP API** (NanoHTTPD) for your computer to drive it, with a bearer token.
+
+Kotlin, minSdk 26, targetSdk 35, no Google Play services. Plain Android views, no AppCompat.
+
+## Build
+
+```bash
+cd android
+echo "sdk.dir=$HOME/android-sdk" > local.properties   # needs platforms;android-35 and build-tools;35.0.0
+./gradlew testDebugUnitTest assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Setup on the phone
+
+1. Install the APK (`adb install app-debug.apk`, or copy it over and open it).
+2. Open **wacr**. The relay starts as a foreground service (a small ongoing notification).
+3. **Android 13+ only:** sideloaded apps cannot turn on accessibility until you open
+   *App info → ⋮ → Allow restricted settings*. The app has a button for App info.
+4. Tap **Grant notification access** and turn on *wacr WhatsApp listener*.
+5. Tap **Enable accessibility service** and turn on *wacr WhatsApp control*.
+6. Tap **Allow phone state**. Without it the call guard fails closed and every send is refused.
+7. Tap **Battery: don't optimise wacr**, so Android does not kill the relay.
+8. Fill in the webhook URL and key (optional), the bind address, and your own number (for
+   `contact: "self"`). Tap **Save and (re)start relay**.
+9. Tap **Show API token** and copy it to the computer that will call the API. It is shown nowhere else
+   and is never logged. **New API token** replaces it.
+
+The API listens on `127.0.0.1:8765` by default, so only apps on the phone can reach it. To call it from
+another machine, set the bind address to the phone's private VPN or LAN address (or `0.0.0.0`). The API
+is plain HTTP: keep it on a private network. Only numeric addresses (and `localhost`) are accepted.
+To change the bind address without the settings UI, from adb:
+
+```bash
+adb shell am start -n app.wacr/.android.BindHostActivity --es bind_host 127.0.0.1
+```
+
+That activity is not exported; other apps cannot start it. The launcher activity ignores bind extras.
+
+## API
+
+Every request needs `Authorization: Bearer <token>`. Responses are JSON, shaped like the wacr/wacdp
+CLI output (`transport: "android-app"`).
+
+| Method and path | Body / query | Does |
+|---|---|---|
+| `GET /health` | | Listener, accessibility, call guard, queue depth, rate-limit state, WhatsApp installed |
+| `GET /notifications` | | The last 50 chats seen in notifications, with `chat_key`, messages and `can_reply` |
+| `GET /scrape_chat_list` | `?launch=1` to bring WhatsApp to the front first | `{ok,title,chats:[{who,preview,unread,muted,time}]}` like `scrape_chat_list.py` |
+| `POST /send_to_contact` | `{"contact":"+15550001111"\|"self","text":"…"}` | Like `send_to_contact.py`: `ok`, `delivered_tick`, `tick`, `warning`, `elapsed_ms` |
+| `POST /send_media_to_contact` | `{"contact":…,"file_name":"x.pdf","pdf_base64":"…"}` | One PDF, like `send_media_to_contact.py` |
+| `POST /reply` | `{"chat_key":"<from /notifications>","text":"…"}` | Reply through the notification's reply box |
+
+```bash
+TOKEN=…; PHONE=http://127.0.0.1:8765
+curl -s -H "Authorization: Bearer $TOKEN" $PHONE/health
+curl -s -H "Authorization: Bearer $TOKEN" -d '{"contact":"self","text":"test"}' $PHONE/send_to_contact
+```
+
+Errors: `401 unauthorized`, `400 title_not_supported` (chat names are not resolved, only numbers or
+`self`), `400 not_implemented` (non-PDF files, captions), `403 target_not_allowed`, `409 LIVE_CALL`,
+`429 SEND_TOO_SOON` / `DAILY_CAP` / `SEND_IN_PROGRESS` with `retry_after_s`, `502` when WhatsApp did
+not confirm the send. A send that cannot prove it opened the intended chat returns `chat_not_verified`.
+
+## Safety
+
+- **Call guard.** Every send, PDF, quick reply, and chat-list launch is refused while a cellular call
+  is ringing or active (`TelephonyManager`) or any app holds a call audio mode (catches WhatsApp and
+  other VoIP calls). It is checked before opening the chat and again right before tapping Send. No
+  phone-state permission = busy. A second send while one is still in flight is refused (`SEND_IN_PROGRESS`).
+- **Slow by default.** At least 90 s between sends (floor 10 s) and 30 sends a day. Quick replies count
+  too. WhatsApp restricts accounts that look automated, and repeated restrictions can end in a ban.
+- **Allowlist.** Set *Allowed numbers* to pin who may receive anything, including notification
+  replies (the chat's number must match; a name with no digits is refused). `self` is always allowed
+  for `/send_to_contact`.
+- **Existing chats.** `whatsapp://send` will open a chat with any number, including one you never
+  talked to. Starting new chats from automation is a classic restriction trigger. Don't.
+- **No picker tapping.** If WhatsApp shows a contact picker for a PDF instead of the chat, wacr stops
+  and reports `no_send_button_or_picker_shown`. It never taps through lists.
+- The accessibility service only acts when the API asks. It ignores every app except WhatsApp.
+- No numbers, hosts, keys or tokens are in the code. Settings live in the app's private storage.
+- Automating WhatsApp may break its terms of service. Use it on your own account, at your own risk.
+
+## Limits
+
+- WhatsApp view ids (`entry`, `send`, `status`, `contact_row_container`, …) change between WhatsApp
+  versions. When a send fails with `chat_not_opened` / `no_send_button`, check the ids first.
+- Notifications only exist for chats that notify: muted chats and the chat you have open do not show up.
+- Only the newest message's tick is read, and only if the tick list changed after Send.
+- The screen must be on and unlocked for sends (accessibility cannot type into a locked phone).
+- The `jid` extra for PDFs is undocumented WhatsApp behaviour and may stop working.
+- Android may still kill the listener on aggressive OEM builds. A watchdog asks for a rebind every 30 s.
+
+## Layout
+
+- `app/src/main/java/app/wacr/core/`: pure Kotlin (parsing, dedupe, payloads, queue, rate limit, API
+  routing). Unit-tested on the JVM, no Android needed.
+- `app/src/main/java/app/wacr/android/`: services, the accessibility driver, the HTTP adapter and the
+  settings screen.

@@ -1,0 +1,308 @@
+package app.wacr.android
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
+import android.app.RemoteInput
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.FileProvider
+import app.wacr.android.WaAccessibilityService.Companion.recycleQuietly
+import app.wacr.core.Backend
+import app.wacr.core.ChatListParser
+import app.wacr.core.Payload
+import app.wacr.core.Target
+import app.wacr.core.TickParser
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.URLEncoder
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+
+/** Drives WhatsApp through the accessibility service. One UI action at a time. */
+class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backend {
+    private val ui = Executors.newSingleThreadExecutor()
+
+    private fun <T> onUi(timeoutS: Long, f: () -> T): T {
+        val fut = ui.submit(Callable { f() })
+        return try {
+            fut.get(timeoutS, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            fut.cancel(true)
+            throw e
+        }
+    }
+
+    override fun health(): JSONObject {
+        val pm = ctx.packageManager
+        val installed = JSONObject()
+        for (p in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+            installed.put(p, try { pm.getPackageInfo(p, 0); true } catch (_: Exception) { false })
+        }
+        val rate = JSONObject()
+        relay.limiter.status().forEach { (k, v) -> rate.put(k, v) }
+        val busy = relay.guard.busyReason()
+        return JSONObject()
+            .put("ok", true)
+            .put("transport", "android-app")
+            .put("version", appVersion())
+            .put("listener_connected", relay.listenerConnected)
+            .put("notification_access", notificationAccess(ctx))
+            .put("accessibility_enabled", WaAccessibilityService.instance != null)
+            .put("call_idle", busy == null)
+            .put("call_detail", busy ?: JSONObject.NULL)
+            .put("queue_depth", relay.queue.size())
+            .put("webhook", JSONObject().put("configured", relay.config.webhookUrl.isNotEmpty()).put("last", relay.lastWebhookStatus))
+            .put("rate", rate)
+            .put("self_number_set", relay.config.selfNumber.isNotEmpty())
+            .put("wa_package", relay.config.waPackage)
+            .put("wa_installed", installed)
+    }
+
+    override fun notifications(): JSONObject {
+        val arr = JSONArray()
+        relay.recentChats().forEach { arr.put(Payload.detail(it)) }
+        return JSONObject().put("ok", true).put("chats", arr)
+    }
+
+    override fun replyWho(chatKey: String): String? =
+        relay.recentChats().firstOrNull { it.chatKey == chatKey }?.who
+
+    override fun reply(chatKey: String, text: String): JSONObject {
+        val action = relay.replyFor(chatKey)
+            ?: return JSONObject().put("ok", false).put("error", "no_reply_action")
+                .put("detail", "no live notification with a reply box for that chat_key")
+        val inputs = action.remoteInputs?.filter { it.allowFreeFormInput }.orEmpty()
+        if (inputs.isEmpty()) return JSONObject().put("ok", false).put("error", "no_reply_action")
+        val intent = Intent()
+        val results = android.os.Bundle()
+        inputs.forEach { results.putCharSequence(it.resultKey, text) }
+        RemoteInput.addResultsToIntent(inputs.toTypedArray(), intent, results)
+        return try {
+            action.actionIntent.send(ctx, 0, intent)
+            JSONObject().put("ok", true).put("send_pressed", true).put("chat_key", chatKey).put("text", text)
+                .put("transport", "android-notification-reply")
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", "reply_failed").put("detail", e.javaClass.simpleName)
+        }
+    }
+
+    override fun listChats(launch: Boolean): JSONObject = onUi(30) {
+        val svc = WaAccessibilityService.instance ?: return@onUi notEnabled()
+        val pkg = relay.config.waPackage
+        if (launch) {
+            val i = ctx.packageManager.getLaunchIntentForPackage(pkg)
+                ?: return@onUi JSONObject().put("error", "wa_not_installed")
+            ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            pause(2500)
+        }
+        cancelled()
+        val root = svc.snapshot()
+        val out = if (root == null || svc.rootPackage() != pkg) {
+            JSONObject().put("error", "no_chat_list").put("sample", "WhatsApp is not in front")
+        } else {
+            ChatListParser.parse(root)
+        }
+        if (launch) svc.home()
+        out
+    }
+
+    override fun sendText(target: Target, text: String): JSONObject = onUi(75) {
+        val t0 = SystemClock.elapsedRealtime()
+        val svc = WaAccessibilityService.instance ?: return@onUi notEnabled()
+        val digits = digitsFor(target) ?: return@onUi selfMissing()
+        val pkg = relay.config.waPackage
+        val uri = Uri.parse("whatsapp://send?phone=$digits&text=" + URLEncoder.encode(text, "UTF-8").replace("+", "%20"))
+        val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(pkg)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val out = JSONObject().put("contact", if (target is Target.Self) "self" else digits)
+            .put("resolved_title", if (target is Target.Self) "self" else digits)
+            .put("text", text).put("transport", "android-app").put("aria", JSONObject.NULL).put("svgs", JSONObject.NULL)
+        var beforeTicks: List<String> = emptyList()
+        try {
+            val beforeHeader = svc.conversationHeader(pkg)
+            ctx.startActivity(intent)
+            val entry = waitFor(12_000) {
+                if (svc.rootPackage() != pkg) null else svc.findById("$pkg:id/entry")
+            } ?: return@onUi fail(out, "chat_not_opened", svc)
+            try {
+                cancelled()
+                if (!confirmChat(svc, pkg, digits, text, entry, beforeHeader)) {
+                    return@onUi fail(out, "chat_not_verified", svc)
+                }
+                beforeTicks = svc.snapshot()?.let { TickParser.all(it) }.orEmpty()
+                relay.guard.busyReason()?.let { return@onUi fail(out.put("detail", it), "LIVE_CALL", svc) }
+                cancelled()
+                val send = waitFor(5_000) {
+                    if (svc.rootPackage() != pkg) null else svc.findSend(pkg)
+                } ?: return@onUi fail(out, "no_send_button", svc)
+                try {
+                    cancelled()
+                    if (!svc.click(send)) return@onUi fail(out, "send_click_failed", svc)
+                } finally {
+                    recycleQuietly(send)
+                }
+            } finally {
+                recycleQuietly(entry)
+            }
+            out.put("send_pressed", true)
+            val (status, desc) = waitTick(svc, beforeTicks, 15_000)
+            val delivered = TickParser.isDelivered(status)
+            out.put("ok", status != null).put("delivered_tick", delivered).put("tick", status ?: "no-tick-yet")
+                .put("tick_desc", desc ?: JSONObject.NULL)
+                .put(
+                    "warning",
+                    when {
+                        delivered -> JSONObject.NULL
+                        status != null -> "bubble visible but no delivery tick yet - may not have reached phone"
+                        else -> "message not confirmed in chat"
+                    },
+                )
+        } finally {
+            svc.home()
+        }
+        out.put("elapsed_ms", SystemClock.elapsedRealtime() - t0)
+    }
+
+    override fun sendPdf(target: Target, fileName: String, bytes: ByteArray): JSONObject = onUi(90) {
+        val t0 = SystemClock.elapsedRealtime()
+        val svc = WaAccessibilityService.instance ?: return@onUi notEnabled()
+        val digits = digitsFor(target) ?: return@onUi selfMissing()
+        val pkg = relay.config.waPackage
+        val dir = File(ctx.cacheDir, "outbox").apply { mkdirs() }
+        val safe = fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(120).ifEmpty { "document.pdf" }
+        val f = File(dir, safe)
+        f.writeBytes(bytes)
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+        val send = Intent(Intent.ACTION_SEND).setType("application/pdf").setPackage(pkg)
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .putExtra("jid", "$digits@s.whatsapp.net")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val out = JSONObject().put("contact", if (target is Target.Self) "self" else digits)
+            .put("resolved_title", if (target is Target.Self) "self" else digits)
+            .put("files", JSONArray().put(safe)).put("n", 1).put("caption", "").put("set", JSONObject.NULL)
+            .put("send_aria", JSONObject.NULL).put("transport", "android-app")
+        var beforeTicks: List<String> = emptyList()
+        try {
+            ctx.startActivity(send)
+            val btn = waitFor(15_000) {
+                if (svc.rootPackage() != pkg) null else svc.findSend(pkg)
+            } ?: return@onUi fail(out, "no_send_button_or_picker_shown", svc)
+            try {
+                cancelled()
+                relay.guard.busyReason()?.let { return@onUi fail(out.put("detail", it), "LIVE_CALL", svc) }
+                beforeTicks = svc.snapshot()?.let { TickParser.all(it) }.orEmpty()
+                if (!svc.click(btn)) return@onUi fail(out, "send_click_failed", svc)
+            } finally {
+                recycleQuietly(btn)
+            }
+            out.put("send_pressed", true)
+            val (status, _) = waitTick(svc, beforeTicks, 20_000)
+            out.put("ok", status != null)
+                .put("verify", JSONObject().put("text", JSONObject.NULL).put("imageThumb", false).put("imgs", 0)
+                    .put("sticker", false).put("tick", status ?: "no-tick-yet"))
+            if (status == null) out.put("error", "send_not_verified")
+        } finally {
+            svc.home()
+            f.delete()
+        }
+        out.put("elapsed_ms", SystemClock.elapsedRealtime() - t0)
+    }
+
+    /**
+     * Refuse to type into or send from a chat we did not just open. If the URI prefilled the text,
+     * WhatsApp opened the intended chat. If it did not, we only fill the box when the header is the
+     * target number or the conversation clearly changed after the intent (a named contact switch).
+     * A failed intent that leaves the previous chat in front is rejected instead of being overwritten.
+     */
+    private fun confirmChat(
+        svc: WaAccessibilityService,
+        pkg: String,
+        digits: String,
+        text: String,
+        entry: AccessibilityNodeInfo,
+        beforeHeader: String?,
+    ): Boolean {
+        if (svc.rootPackage() != pkg) return false
+        val header = svc.conversationHeader(pkg) ?: return false
+        val prefilled = entry.text?.toString()?.trim() == text.trim()
+        if (prefilled) return true
+        val headerDigits = header.filter { it.isDigit() }
+        val numberInHeader = headerDigits.length >= 8 &&
+            (headerDigits == digits || digits.endsWith(headerDigits) || headerDigits.endsWith(digits))
+        val switched = header != beforeHeader
+        if (!numberInHeader && !switched) return false
+        return svc.setText(entry, text)
+    }
+
+    private fun waitTick(svc: WaAccessibilityService, before: List<String>, ms: Long): Pair<String?, String?> {
+        val end = SystemClock.elapsedRealtime() + ms
+        var last: Pair<String, String>? = null
+        while (SystemClock.elapsedRealtime() < end) {
+            cancelled()
+            val root = svc.snapshot()
+            if (root != null && TickParser.all(root) != before) {
+                last = TickParser.newest(root)
+                if (last != null && TickParser.isDelivered(last.first)) break
+            }
+            pause(700)
+        }
+        return last?.first to last?.second
+    }
+
+    private fun <T> waitFor(ms: Long, f: () -> T?): T? {
+        val end = SystemClock.elapsedRealtime() + ms
+        while (SystemClock.elapsedRealtime() < end) {
+            cancelled()
+            f()?.let { return it }
+            pause(400)
+        }
+        return null
+    }
+
+    private fun pause(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedException("cancelled")
+        }
+    }
+
+    private fun cancelled() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("cancelled")
+    }
+
+    private fun digitsFor(t: Target): String? = when (t) {
+        is Target.Number -> t.digits
+        Target.Self -> relay.config.selfNumber.ifEmpty { null }
+    }
+
+    private fun fail(out: JSONObject, error: String, svc: WaAccessibilityService): JSONObject {
+        svc.home()
+        return out.put("ok", false).put("error", error)
+    }
+
+    private fun notEnabled() = JSONObject().put("ok", false).put("error", "accessibility_not_enabled")
+    private fun selfMissing() = JSONObject().put("ok", false).put("error", "self_number_not_set")
+
+    private fun appVersion(): String = try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
+    } catch (_: Exception) {
+        "?"
+    }
+
+    companion object {
+        fun notificationAccess(ctx: Context): Boolean {
+            val flat = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners").orEmpty()
+            val me = ComponentName(ctx, WaNotificationListener::class.java)
+            return flat.split(':').mapNotNull { ComponentName.unflattenFromString(it) }.any { it == me }
+        }
+    }
+}
