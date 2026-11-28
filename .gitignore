@@ -10,6 +10,9 @@ logs/
 *.jsonl
 .env
 .DS_Store
+# adb / uiautomator dumps in the python tree, not the Android app
 *.xml
 !tests/fixtures/*.xml
+!android/**/*.xml
 *.png
+!android/**/*.png

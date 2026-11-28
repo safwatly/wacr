@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_description">wacr reads the WhatsApp screen and taps Send only when your own local wacr API asks it to send a message or read the chat list. It ignores every other app and never acts during a call.</string>
+</resources>
