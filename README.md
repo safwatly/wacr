@@ -79,7 +79,13 @@ Exit codes follow wacdp: `0` delivered, `2` sent but no delivery tick yet, `1` e
 | `scrape_chat_list.py` | **yes**, same shape `{ok,title,chats:[{who,preview,unread,muted,time}]}` | reads the on-screen list (about 8-10 rows, not 80). Errors `no_chat_list`, `not_logged_in` |
 | `open_chat.py` | **partial**, untested | numbers/`self` only; returns Home afterwards (wacdp leaves the chat open) |
 | `daemon.py` | **yes**, same webhook payload | source is notifications, see below |
-| `reply_to_message`, `react_to_message`, `edit_outgoing`, `delete_outgoing`, `delete_chat`, `forward_message`, `archive_chat` | **stubs** | print `{"ok":false,"error":"not_implemented"}`, exit 3 |
+| `reply_to_message.py` `--contact --needle --text` | **yes** | long-presses the matching message, taps Reply, sends. Needle matches the message text (exact, else contains, newest wins). Numbers or `self` only |
+| `react_to_message.py` `--contact --needle --emoji` | **yes**, quick reactions only | 👍 ❤ 😂 😮 😢 🙏 (WhatsApp's default six; the picker bar is not in the accessibility tree, so it is tapped by position and the reaction bubble is checked afterwards). Reacting twice with the same emoji removes it |
+| `edit_outgoing.py` `--contact --needle --text` | **yes** | your own text messages up to about 15 minutes old (WhatsApp's limit), else `edit_not_available` |
+| `delete_outgoing.py` `--contact --needle [--for-me-ok]` | **yes** | prefers Delete for everyone. Falls back to Delete for me only with `for_me_ok` (or `for_me` to force it). Self chat only offers Delete for me |
+| `forward_message.py` `--from-contact --needle --to-contact` | **yes** | destination must be on the allowlist (an empty allowlist means self only for forwards) |
+| `archive_chat.py` `--contact [--unarchive]` | **yes** | acts on an existing chat row; unarchive goes through the Archived row |
+| `delete_chat` | **stub** | prints `{"ok":false,"error":"not_implemented"}`, exit 3 |
 | `wa_cdp.py`, `ensure.sh`, `supervise.sh` | not ported | CDP-only / service wrappers |
 
 Other gaps: no group-chat sending, no title search, no voice notes, `needle`-based message targeting
