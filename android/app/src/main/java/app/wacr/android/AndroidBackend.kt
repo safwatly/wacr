@@ -48,6 +48,7 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
             .put("queue_depth", relay.queue.size())
             .put("webhook", JSONObject().put("configured", relay.config.webhookUrl.isNotEmpty()).put("last", relay.lastWebhookStatus))
             .put("rate", rate)
+            .put("self_number_set", relay.config.selfNumber.isNotEmpty())
             .put("wa_package", relay.config.waPackage)
             .put("wa_installed", installed)
     }

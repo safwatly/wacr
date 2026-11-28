@@ -80,8 +80,12 @@ class MainActivity : Activity() {
         }
         col.addView(tokenView)
 
+        intent.getStringExtra("bind_host")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            c.bindHost = it
+            fields["bind_host"]?.setText(it)
+        }
         setContentView(ScrollView(this).apply { addView(col) })
-        RelayService.start(this)
+        RelayService.start(this, restart = intent.hasExtra("bind_host"))
     }
 
     override fun onResume() {
