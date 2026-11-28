@@ -1,0 +1,64 @@
+package app.wacr.core
+
+/** WhatsApp packages wacr listens to and drives. */
+val WA_PKGS = setOf("com.whatsapp", "com.whatsapp.w4b")
+
+/** One message line inside a MessagingStyle notification. */
+data class RawMessage(val sender: String, val text: String, val time: Long)
+
+/** Plain copy of the parts of a StatusBarNotification wacr needs. No Android types, so it is unit-testable. */
+data class RawNotification(
+    val pkg: String,
+    val key: String,
+    val postTime: Long,
+    val title: String?,
+    val text: String?,
+    val conversationTitle: String?,
+    val isGroup: Boolean,
+    val isGroupSummary: Boolean,
+    val hasMessagingStyle: Boolean,
+    val messages: List<RawMessage>,
+    val hasReplyAction: Boolean = false,
+)
+
+data class IncomingMessage(
+    val pkg: String,
+    val chatKey: String,
+    val who: String,
+    val group: Boolean,
+    val sender: String,
+    val text: String,
+    val time: Long,
+)
+
+/** One chat's notification state, wacdp-style (who / preview / unread). */
+data class ChatUpdate(
+    val pkg: String,
+    val chatKey: String,
+    val who: String,
+    val group: Boolean,
+    val unread: Int,
+    val preview: String,
+    val lastTime: Long,
+    val messages: List<IncomingMessage>,
+    val canReply: Boolean = false,
+)
+
+/** Minimal accessibility-tree snapshot. id is the full view id, e.g. "com.whatsapp:id/status". */
+data class UiNode(
+    val id: String = "",
+    val text: String = "",
+    val desc: String = "",
+    val top: Int = 0,
+    val bottom: Int = 0,
+    val clickable: Boolean = false,
+    val children: List<UiNode> = emptyList(),
+) {
+    fun walk(): Sequence<UiNode> = sequence {
+        yield(this@UiNode)
+        for (c in children) yieldAll(c.walk())
+    }
+
+    /** id with any "pkg:id/" prefix removed. */
+    val shortId: String get() = id.substringAfter(":id/", id)
+}
