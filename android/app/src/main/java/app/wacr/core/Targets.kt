@@ -32,6 +32,16 @@ object Targets {
     }
 
     /**
+     * Forward destinations: self is always fine, any number must be on a non-empty allowlist.
+     * An empty allowlist does NOT mean "anyone" here, because forwarding moves content to a third party.
+     */
+    fun allowedStrict(t: Target, allow: Collection<String>): Boolean {
+        if (t is Target.Self) return true
+        val list = allow.map { a -> a.filter { it.isDigit() } }.filter { it.isNotEmpty() }
+        return list.isNotEmpty() && list.any { it == (t as Target.Number).digits }
+    }
+
+    /**
      * Allowlist for a notification reply. Empty allowlist = any chat.
      * When a list is set, the chat's "who" must resolve to one of those numbers (exact digits).
      * A name with no digits is refused: we cannot prove it is an allowed number.

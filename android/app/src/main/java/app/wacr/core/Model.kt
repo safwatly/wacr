@@ -53,6 +53,8 @@ data class UiNode(
     val bottom: Int = 0,
     val clickable: Boolean = false,
     val children: List<UiNode> = emptyList(),
+    val left: Int = 0,
+    val right: Int = 0,
 ) {
     fun walk(): Sequence<UiNode> = sequence {
         yield(this@UiNode)

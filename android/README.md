@@ -63,6 +63,20 @@ CLI output (`transport: "android-app"`).
 | `POST /send_to_contact` | `{"contact":"+15550001111"\|"self","text":"…"}` | Like `send_to_contact.py`: `ok`, `delivered_tick`, `tick`, `warning`, `elapsed_ms` |
 | `POST /send_media_to_contact` | `{"contact":…,"file_name":"x.pdf","pdf_base64":"…"}` | One PDF, like `send_media_to_contact.py` |
 | `POST /reply` | `{"chat_key":"<from /notifications>","text":"…"}` | Reply through the notification's reply box |
+| `POST /reply_to_message` | `{"contact":…,"needle":"…","text":"…"}` | Quote the matching message and send `text`. Reports `quote_shown` |
+| `POST /react_to_message` | `{"contact":…,"needle":"…","emoji":"👍"}` | Quick reaction (👍 ❤ 😂 😮 😢 🙏). Reports `reaction_shown` |
+| `POST /edit_outgoing` | `{"contact":…,"needle":"…","text":"new text"}` | Edit your own message (WhatsApp allows about 15 minutes). Reports `edited_text_shown` |
+| `POST /delete_outgoing` | `{"contact":…,"needle":"…","for_me_ok":false,"for_me":false}` | Delete for everyone; `for_me_ok` allows Delete for me as a fallback, `for_me` forces it. Reports `mode` and `message_gone` |
+| `POST /forward_message` | `{"from_contact":…,"needle":"…","to_contact":…}` | Forward to an allowlisted contact (`self` always OK) |
+| `POST /archive_chat` | `{"contact":…,"unarchive":false}` | Archive or unarchive an existing chat |
+
+Message actions long-press the bubble through the accessibility service (`dispatchGesture`), so the
+service must be enabled. They locate the message by text on screen (scrolling up a few screens if
+needed): an exact match uses the newest copy, a contains-match is used only when it is unique, and
+several contains-only hits return `ambiguous_message`. Pass `"time":"19:50"` to pick one of several
+identical messages. Menu entries are matched by exact label in English and Arabic, with view ids first,
+and only inside the selection bar. They count against the same rate limit as sends, take the same call
+guard and allowlist, and verify the result on screen before returning `ok`. `delete_chat` is still a stub.
 
 ```bash
 TOKEN=…; PHONE=http://127.0.0.1:8765
@@ -71,7 +85,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -d '{"contact":"self","text":"test"}' 
 ```
 
 Errors: `401 unauthorized`, `400 title_not_supported` (chat names are not resolved, only numbers or
-`self`), `400 not_implemented` (non-PDF files, captions), `403 target_not_allowed`, `409 LIVE_CALL`,
+`self`), `400 not_implemented` (non-PDF files, captions), `501` (backend without message actions), `403 target_not_allowed`, `409 LIVE_CALL`,
 `429 SEND_TOO_SOON` / `DAILY_CAP` / `SEND_IN_PROGRESS` with `retry_after_s`, `502` when WhatsApp did
 not confirm the send. A send that cannot prove it opened the intended chat returns `chat_not_verified`.
 
@@ -110,3 +124,8 @@ not confirm the send. A send that cannot prove it opened the intended chat retur
   routing). Unit-tested on the JVM, no Android needed.
 - `app/src/main/java/app/wacr/android/`: services, the accessibility driver, the HTTP adapter and the
   settings screen.
+
+## Gestures permission
+
+Message actions need the accessibility service flag canPerformGestures (long-press and position taps).
+It is declared in the service config and only used inside the actions above, never in the background.

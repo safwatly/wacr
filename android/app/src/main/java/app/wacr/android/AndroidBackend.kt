@@ -10,6 +10,7 @@ import android.app.RemoteInput
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.FileProvider
 import app.wacr.android.WaAccessibilityService.Companion.recycleQuietly
+import app.wacr.core.ActionBackend
 import app.wacr.core.Backend
 import app.wacr.core.ChatListParser
 import app.wacr.core.Payload
@@ -25,8 +26,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 /** Drives WhatsApp through the accessibility service. One UI action at a time. */
-class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backend {
+class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backend, ActionBackend {
     private val ui = Executors.newSingleThreadExecutor()
+    private val driver = ActionDriver(ctx, relay, ::pause, ::cancelled)
+
+    override fun replyToMessage(target: Target, needle: String, text: String, time: String?) = onUi(150) { driver.replyToMessage(target, needle, text, time) }
+    override fun reactToMessage(target: Target, needle: String, emoji: String, time: String?) = onUi(90) { driver.reactToMessage(target, needle, emoji, time) }
+    override fun editOutgoing(target: Target, needle: String, text: String, time: String?) = onUi(120) { driver.editOutgoing(target, needle, text, time) }
+    override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String?) =
+        onUi(90) { driver.deleteOutgoing(target, needle, forMe, forMeOk, time) }
+    override fun forwardMessage(from: Target, needle: String, to: Target, time: String?) = onUi(150) { driver.forwardMessage(from, needle, to, time) }
+    override fun archiveChat(target: Target, unarchive: Boolean) = onUi(90) { driver.archiveChat(target, unarchive) }
 
     private fun <T> onUi(timeoutS: Long, f: () -> T): T {
         val fut = ui.submit(Callable { f() })

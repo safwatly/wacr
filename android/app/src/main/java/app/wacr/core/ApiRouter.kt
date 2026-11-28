@@ -39,6 +39,7 @@ class ApiRouter(
     private val limiter: RateLimiter,
     private val allowlist: () -> Collection<String>,
     private val maxPdfBytes: Int = 16 * 1024 * 1024,
+    private val actions: ActionBackend? = backend as? ActionBackend,
 ) {
     private val sending = AtomicBoolean(false)
 
@@ -53,6 +54,12 @@ class ApiRouter(
                 p == "/send_to_contact" && method == "POST" -> sendText(json(body))
                 p == "/send_media_to_contact" && method == "POST" -> sendPdf(json(body))
                 p == "/reply" && method == "POST" -> reply(json(body))
+                p == "/reply_to_message" && method == "POST" -> replyToMessage(json(body))
+                p == "/react_to_message" && method == "POST" -> reactToMessage(json(body))
+                p == "/edit_outgoing" && method == "POST" -> editOutgoing(json(body))
+                p == "/delete_outgoing" && method == "POST" -> deleteOutgoing(json(body))
+                p == "/forward_message" && method == "POST" -> forwardMessage(json(body))
+                p == "/archive_chat" && method == "POST" -> archiveChat(json(body))
                 p in ROUTES -> err(405, "method_not_allowed")
                 else -> err(404, "not_found")
             }
@@ -156,8 +163,82 @@ class ApiRouter(
         }
     }
 
+    private fun contact(b: JSONObject, key: String = "contact"): Target {
+        val raw = b.optString(key)
+        if (raw.isBlank()) throw BadRequest("missing_$key")
+        return Targets.parse(raw)
+    }
+
+    private fun needle(b: JSONObject): String {
+        val n = b.optString("needle")
+        if (n.isBlank()) throw BadRequest("missing_needle")
+        if (n.length > 500) throw BadRequest("needle_too_long")
+        return n
+    }
+
+    private fun timeOf(b: JSONObject): String? = b.optString("time").trim().ifEmpty { null }
+
+    private fun text(b: JSONObject): String {
+        val t = b.optString("text")
+        if (t.isBlank()) throw BadRequest("missing_text")
+        if (t.length > 4000) throw BadRequest("text_too_long")
+        return t
+    }
+
+    /** Shared gate for every message action: backend present, lock, allowlist, call guard, rate limit. */
+    private fun action(vararg targets: Target, strictFrom: Int = -1, run: (ActionBackend) -> JSONObject): ApiResponse {
+        val a = actions ?: return ApiResponse(
+            501,
+            JSONObject().put("ok", false).put("error", "not_implemented").put("detail", "backend has no message actions"),
+        )
+        return withSendLock {
+            for ((i, t) in targets.withIndex()) {
+                val ok = if (i == strictFrom) Targets.allowedStrict(t, allowlist()) else Targets.allowed(t, allowlist())
+                if (!ok) return@withSendLock err(403, "target_not_allowed")
+            }
+            preflight(targets[0])?.let { return@withSendLock it }
+            finish(run(a))
+        }
+    }
+
+    private fun replyToMessage(b: JSONObject): ApiResponse {
+        val t = contact(b); val n = needle(b); val x = text(b)
+        return action(t) { it.replyToMessage(t, n, x, timeOf(b)) }
+    }
+
+    private fun reactToMessage(b: JSONObject): ApiResponse {
+        val t = contact(b); val n = needle(b)
+        val e = b.optString("emoji").trim()
+        if (e.isEmpty()) throw BadRequest("missing_emoji")
+        if (!EmojiBar.supported(e)) throw BadRequest("emoji_not_supported")
+        return action(t) { it.reactToMessage(t, n, e, timeOf(b)) }
+    }
+
+    private fun editOutgoing(b: JSONObject): ApiResponse {
+        val t = contact(b); val n = needle(b); val x = text(b)
+        return action(t) { it.editOutgoing(t, n, x, timeOf(b)) }
+    }
+
+    private fun deleteOutgoing(b: JSONObject): ApiResponse {
+        val t = contact(b); val n = needle(b)
+        val forMe = b.optBoolean("for_me")
+        val forMeOk = b.optBoolean("for_me_ok") || b.optBoolean("for_me") || b.optBoolean("for-me-ok")
+        return action(t) { it.deleteOutgoing(t, n, forMe, forMeOk, timeOf(b)) }
+    }
+
+    private fun forwardMessage(b: JSONObject): ApiResponse {
+        val from = contact(b, "from_contact"); val to = contact(b, "to_contact"); val n = needle(b)
+        return action(from, to, strictFrom = 1) { it.forwardMessage(from, n, to, timeOf(b)) }
+    }
+
+    private fun archiveChat(b: JSONObject): ApiResponse {
+        val t = contact(b)
+        val un = b.optBoolean("unarchive")
+        return action(t) { it.archiveChat(t, un) }
+    }
+
     private fun finish(r: JSONObject): ApiResponse {
-        if (r.optBoolean("send_pressed")) limiter.record()
+        if (r.optBoolean("send_pressed") || r.optBoolean("action_pressed")) limiter.record()
         return ApiResponse(if (r.optBoolean("ok")) 200 else 502, r)
     }
 
@@ -178,6 +259,7 @@ class ApiRouter(
     private class BadRequest(msg: String) : Exception(msg)
 
     companion object {
-        val ROUTES = setOf("/health", "/notifications", "/scrape_chat_list", "/send_to_contact", "/send_media_to_contact", "/reply")
+        val ROUTES = setOf("/health", "/notifications", "/scrape_chat_list", "/send_to_contact", "/send_media_to_contact", "/reply",
+            "/reply_to_message", "/react_to_message", "/edit_outgoing", "/delete_outgoing", "/forward_message", "/archive_chat")
     }
 }

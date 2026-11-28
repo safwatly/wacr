@@ -1,11 +1,16 @@
 package app.wacr.android
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import app.wacr.core.UiNode
+import app.wacr.core.WA_PKGS
 
 /**
  * Only reads the screen and taps when the local API asks for a send or a chat-list read.
@@ -68,6 +73,8 @@ class WaAccessibilityService : AccessibilityService() {
             bottom = r.bottom,
             clickable = n.isClickable,
             children = kids,
+            left = r.left,
+            right = r.right,
         )
     }
 
@@ -137,6 +144,75 @@ class WaAccessibilityService : AccessibilityService() {
     }
 
     fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
+
+    /**
+     * True when WhatsApp (or Business) is the active window. dispatchGesture is not limited by
+     * packageNames, so every position tap must check this first or it can hit another app or a popup.
+     */
+    fun whatsappInFront(): Boolean = rootPackage() in WA_PKGS
+
+    /** Dispatch a one-finger gesture and wait for it to finish. Needs canPerformGestures. */
+    private fun gesture(x: Int, y: Int, durationMs: Long): Boolean {
+        if (!whatsappInFront()) return false
+        if (x < 0 || y < 0) return false
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
+        val done = CountDownLatch(1)
+        var ok = false
+        val accepted = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) { ok = true; done.countDown() }
+            override fun onCancelled(gestureDescription: GestureDescription?) { done.countDown() }
+        }, null)
+        if (!accepted) return false
+        done.await(5, TimeUnit.SECONDS)
+        return ok
+    }
+
+    fun tap(x: Int, y: Int) = gesture(x, y, 60)
+    fun tapCenter(xy: Pair<Int, Int>) = tap(xy.first, xy.second)
+    fun longPress(x: Int, y: Int) = gesture(x, y, 900)
+    fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
+
+    /** First visible node matching [pred]; the caller recycles it. Does not recycle the returned node. */
+    fun findNode(pred: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val obtained = ArrayList<AccessibilityNodeInfo>()
+        var hit: AccessibilityNodeInfo? = null
+        try {
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.add(root)
+            var seen = 0
+            while (stack.isNotEmpty() && seen < 3000) {
+                val n = stack.removeLast()
+                seen++
+                if (pred(n)) {
+                    hit = n
+                    break
+                }
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let {
+                        obtained.add(it)
+                        stack.add(it)
+                    }
+                }
+            }
+            return hit
+        } finally {
+            val keep = hit
+            obtained.forEach { if (it !== keep) recycleQuietly(it) }
+            if (root !== keep) recycleQuietly(root)
+        }
+    }
+
+    /** Scroll the conversation list towards older messages. */
+    fun scrollConversationUp(pkg: String): Boolean {
+        val list = findById("$pkg:id/list") ?: return false
+        return try {
+            list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+        } finally {
+            recycleQuietly(list)
+        }
+    }
 
     companion object {
         @Volatile var instance: WaAccessibilityService? = null
