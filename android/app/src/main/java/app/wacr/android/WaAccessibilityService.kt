@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import app.wacr.core.UiNode
+import app.wacr.core.WA_PKGS
 
 /**
  * Only reads the screen and taps when the local API asks for a send or a chat-list read.
@@ -144,8 +145,16 @@ class WaAccessibilityService : AccessibilityService() {
 
     fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
 
+    /**
+     * True when WhatsApp (or Business) is the active window. dispatchGesture is not limited by
+     * packageNames, so every position tap must check this first or it can hit another app or a popup.
+     */
+    fun whatsappInFront(): Boolean = rootPackage() in WA_PKGS
+
     /** Dispatch a one-finger gesture and wait for it to finish. Needs canPerformGestures. */
     private fun gesture(x: Int, y: Int, durationMs: Long): Boolean {
+        if (!whatsappInFront()) return false
+        if (x < 0 || y < 0) return false
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
         val done = CountDownLatch(1)
@@ -164,28 +173,34 @@ class WaAccessibilityService : AccessibilityService() {
     fun longPress(x: Int, y: Int) = gesture(x, y, 900)
     fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
 
-    /** First visible node matching [pred]; the caller recycles it. */
+    /** First visible node matching [pred]; the caller recycles it. Does not recycle the returned node. */
     fun findNode(pred: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
+        val obtained = ArrayList<AccessibilityNodeInfo>()
+        var hit: AccessibilityNodeInfo? = null
         try {
             val stack = ArrayDeque<AccessibilityNodeInfo>()
             stack.add(root)
-            var hit: AccessibilityNodeInfo? = null
             var seen = 0
             while (stack.isNotEmpty() && seen < 3000) {
                 val n = stack.removeLast()
                 seen++
-                if (hit == null && pred(n)) hit = n
-                else {
-                    for (i in 0 until n.childCount) n.getChild(i)?.let { stack.add(it) }
-                    if (n !== root) recycleQuietly(n)
+                if (pred(n)) {
+                    hit = n
+                    break
                 }
-                if (hit != null && n !== hit && n !== root) { /* already recycled above */ }
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let {
+                        obtained.add(it)
+                        stack.add(it)
+                    }
+                }
             }
-            stack.forEach { if (it !== root && it !== hit) recycleQuietly(it) }
             return hit
         } finally {
-            recycleQuietly(root)
+            val keep = hit
+            obtained.forEach { if (it !== keep) recycleQuietly(it) }
+            if (root !== keep) recycleQuietly(root)
         }
     }
 

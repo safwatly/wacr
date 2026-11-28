@@ -10,6 +10,7 @@ import app.wacr.core.ActionBackend
 import app.wacr.core.ActionLabels
 import app.wacr.core.ChatMatch
 import app.wacr.core.EmojiBar
+import app.wacr.core.LocateResult
 import app.wacr.core.MessageFinder
 import app.wacr.core.MessageRef
 import app.wacr.core.Target
@@ -91,9 +92,7 @@ class ActionDriver(
             val header = root.walk().firstOrNull { it.shortId == "conversation_contact_name" }
             val status = root.walk().firstOrNull { it.shortId == "conversation_contact_status" }?.text
             val h = header?.text?.ifEmpty { header.desc }
-            if (h == null) return@waitFor null
-            if (ChatMatch.headerMatches(h, status, target, selfDigits())) true
-            else if (h != before) false else null
+            ChatMatch.openedIntended(h, status, target, selfDigits(), before)
         }
         return ok == true
     }
@@ -101,27 +100,40 @@ class ActionDriver(
     private fun findAt(svc: WaAccessibilityService, id: String): AccessibilityNodeInfo? = svc.findById("$pkg:id/$id")
 
     /** Long-press the message and wait for the selection toolbar. Returns the located message. */
-    private fun selectMessage(c: Ctx, needle: String, outgoingOnly: Boolean?): MessageRef? {
+    private fun selectMessage(c: Ctx, needle: String, outgoingOnly: Boolean?, time: String? = null): MessageRef? {
         val svc = c.svc
-        var ref: MessageRef? = null
+        var found: LocateResult = LocateResult.None
         for (attempt in 0..3) {
+            cancelled()
             val root = snap(svc) ?: return null
-            ref = MessageFinder.find(root, needle, outgoing = outgoingOnly)
-            if (ref != null) break
+            found = MessageFinder.locate(root, needle, time = time, outgoing = outgoingOnly)
+            if (found is LocateResult.Found || found is LocateResult.Ambiguous) break
             if (!svc.scrollConversationUp(pkg)) break
             pause(700)
         }
-        val m = ref ?: return null
+        when (found) {
+            is LocateResult.None -> return null
+            is LocateResult.Ambiguous -> {
+                c.out.put("error", "ambiguous_message")
+                    .put("detail", "several messages match that needle; pass time to pick one, or a longer exact phrase")
+                return null
+            }
+            is LocateResult.Found -> {}
+        }
+        val m = (found as LocateResult.Found).message
         c.out.put("matched", JSONObject().put("text", m.text).put("time", m.time).put("outgoing", m.outgoing))
         relay.guard.busyReason()?.let { throw LiveCall(it) }
         if (!svc.longPress(m.centerX, m.centerY)) return null
         val ok = waitFor(4_000) { snap(svc)?.walk()?.any { it.shortId == "action_mode_bar" } == true }
         if (ok != true) return null
-        // exactly one message selected
-        val count = snap(svc)?.walk()?.firstOrNull { it.shortId == "action_bar_title" }?.text?.trim()
-        if (count != null && count != "1") return null
+        // exactly one message selected ("1" or "1 selected")
+        val count = snap(svc)?.walk()?.firstOrNull { it.shortId == "action_bar_title" }?.text?.trim().orEmpty()
+        if (count.isNotEmpty() && !count.matches(Regex("""1(\s+\S+)?"""))) return null
         return m
     }
+
+    private fun failSelect(c: Ctx): JSONObject =
+        fail(c, c.out.optString("error").ifEmpty { "message_not_found" }, c.out.optString("detail").ifEmpty { null })
 
     private class LiveCall(val reason: String) : Exception(reason)
 
@@ -129,26 +141,20 @@ class ActionDriver(
         if (snap(svc)?.walk()?.any { it.shortId == "action_mode_bar" } == true) svc.back()
     }
 
-    /** Toolbar button by exact content-desc (selection bar sits above y=300). */
-    private fun toolbarButton(svc: WaAccessibilityService, labels: Set<String>): AccessibilityNodeInfo? =
-        svc.findNode { n ->
-            val d = n.contentDescription?.toString()
-            d != null && ActionLabels.matches(d, labels) && n.isVisibleToUser && boundsTop(n) < 300
-        }
-
-    private fun boundsTop(n: AccessibilityNodeInfo): Int {
-        val r = android.graphics.Rect()
-        n.getBoundsInScreen(r)
-        return r.top
+    /** A labelled control inside the selection / action-mode bar, tapped by its centre. */
+    private fun toolbarHit(svc: WaAccessibilityService, labels: Set<String>): Pair<Int, Int>? {
+        val root = snap(svc) ?: return null
+        val bar = root.walk().firstOrNull { it.shortId == "action_mode_bar" } ?: return null
+        val btn = bar.walk().firstOrNull {
+            ActionLabels.matches(it.desc, labels) || ActionLabels.matches(it.text, labels)
+        } ?: return null
+        if (btn.right <= btn.left || btn.bottom <= btn.top) return null
+        return ((btn.left + btn.right) / 2) to ((btn.top + btn.bottom) / 2)
     }
 
     private fun clickLabel(svc: WaAccessibilityService, labels: Set<String>): Boolean {
-        val n = waitFor(3_000) { toolbarButton(svc, labels) } ?: return false
-        return try {
-            svc.click(n)
-        } finally {
-            recycleQuietly(n)
-        }
+        val xy = waitFor(3_000) { toolbarHit(svc, labels) } ?: return false
+        return svc.tapCenter(xy)
     }
 
     private fun clickId(svc: WaAccessibilityService, id: String): Boolean {
@@ -206,12 +212,12 @@ class ActionDriver(
 
     // ---- actions ----------------------------------------------------------------------------------
 
-    override fun replyToMessage(target: Target, needle: String, text: String): JSONObject =
+    override fun replyToMessage(target: Target, needle: String, text: String, time: String?): JSONObject =
         act("reply_to_message", target) { c, digits ->
             c.out.put("needle", needle).put("text", text)
             guarded(c) {
                 if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
-                if (selectMessage(c, needle, null) == null) return@guarded fail(c, "message_not_found")
+                if (selectMessage(c, needle, null, time) == null) return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.REPLY)) return@guarded fail(c, "reply_button_not_found")
                 waitFor(3_000) { if (snap(c.svc)?.walk()?.any { it.shortId == "entry" } == true) true else null }
                 val before = tickBefore(c.svc)
@@ -225,11 +231,14 @@ class ActionDriver(
                     }
                 } == true
                 c.out.put("quote_shown", quoted)
+                if (!quoted) {
+                    c.out.put("ok", false).put("error", "quote_not_shown")
+                }
                 c.out
             }
         }
 
-    override fun reactToMessage(target: Target, needle: String, emoji: String): JSONObject =
+    override fun reactToMessage(target: Target, needle: String, emoji: String, time: String?): JSONObject =
         act("react_to_message", target) { c, digits ->
             c.out.put("needle", needle).put("emoji", emoji)
             val dm = ctx.resources.displayMetrics
@@ -238,24 +247,34 @@ class ActionDriver(
                     .put("detail", "quick reactions only: " + EmojiBar.ORDER.joinToString(" "))
             guarded(c) {
                 if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
-                val m = selectMessage(c, needle, null) ?: return@guarded fail(c, "message_not_found")
+                val m = selectMessage(c, needle, null, time) ?: return@guarded failSelect(c)
                 pause(600)
                 relay.guard.busyReason()?.let { throw LiveCall(it) }
+                val forbidden = forbiddenTapBands(c.svc)
                 val ys = listOf(EmojiBar.yAbove(m.centerY, dm.density), EmojiBar.yBelow(m.centerY, dm.density))
+                    .filter { y -> y >= 0 && forbidden.none { y in it } }
                 var shown = false
                 for (y in ys) {
+                    if (dialogButtons(c.svc).isNotEmpty() || pickerVisible(c.svc)) {
+                        closeDialog(c.svc, dialogButtons(c.svc))
+                        return@guarded fail(c, "reaction_hit_wrong_control")
+                    }
                     if (!c.svc.tap(x, y)) continue
                     c.out.put("action_pressed", true)
                     shown = waitFor(4_000) {
                         val root = snap(c.svc) ?: return@waitFor null
+                        if (dialogButtons(c.svc).isNotEmpty() || pickerVisible(c.svc)) return@waitFor false
                         val gone = root.walk().none { it.shortId == "action_mode_bar" }
-                        val row = root.walk().filter { it.shortId.startsWith("conversation_row_") }
-                            .firstOrNull { r -> r.walk().any { it.shortId == "message_text" && ActionLabels.norm(it.text) == ActionLabels.norm(m.text) } }
+                        val row = matchingRow(root, m)
                         if (gone && row != null && EmojiBar.shown(row, emoji)) true else if (gone) false else null
                     } == true
                     if (shown) break
                     closeSelection(c.svc)
-                    break
+                    // try the other Y only if we did not land in a dangerous UI
+                    if (dialogButtons(c.svc).isNotEmpty() || pickerVisible(c.svc)) {
+                        closeDialog(c.svc, dialogButtons(c.svc))
+                        return@guarded fail(c, "reaction_hit_wrong_control")
+                    }
                 }
                 c.out.put("reaction_shown", shown).put("ok", shown)
                 if (!shown) c.out.put("error", "reaction_not_confirmed")
@@ -263,12 +282,12 @@ class ActionDriver(
             }
         }
 
-    override fun editOutgoing(target: Target, needle: String, text: String): JSONObject =
+    override fun editOutgoing(target: Target, needle: String, text: String, time: String?): JSONObject =
         act("edit_outgoing", target) { c, digits ->
             c.out.put("needle", needle).put("text", text)
             guarded(c) {
                 if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
-                if (selectMessage(c, needle, true) == null) return@guarded fail(c, "message_not_found")
+                if (selectMessage(c, needle, true, time) == null) return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.EDIT)) {
                     return@guarded fail(c, "edit_not_available", "only your own messages younger than about 15 minutes can be edited")
                 }
@@ -278,23 +297,24 @@ class ActionDriver(
                 pause(600)
                 if (!setEntryAndSend(c, text)) return@guarded fail(c, "edit_send_failed")
                 c.out.put("send_pressed", true)
+                val want = ActionLabels.norm(text)
                 val done = waitFor(10_000) {
                     val root = snap(c.svc) ?: return@waitFor null
                     if (root.walk().none { it.shortId == "entry" } || root.walk().none { it.shortId == "list" }) return@waitFor null
-                    MessageFinder.find(root, text, outgoing = true)
+                    if (MessageFinder.messages(root).any { it.outgoing && ActionLabels.norm(it.text) == want }) true else null
                 }
-                c.out.put("ok", done != null).put("edited_text_shown", done != null)
-                if (done == null) c.out.put("error", "edit_not_confirmed")
+                c.out.put("ok", done == true).put("edited_text_shown", done == true)
+                if (done != true) c.out.put("error", "edit_not_confirmed")
                 c.out
             }
         }
 
-    override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean): JSONObject =
+    override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String?): JSONObject =
         act("delete_outgoing", target) { c, digits ->
             c.out.put("needle", needle)
             guarded(c) {
                 if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
-                val m = selectMessage(c, needle, if (forMe) null else true) ?: return@guarded fail(c, "message_not_found")
+                val m = selectMessage(c, needle, if (forMe) null else true, time) ?: return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.DELETE)) return@guarded fail(c, "delete_button_not_found")
                 val dialog = waitFor(4_000) { dialogButtons(c.svc).takeIf { it.isNotEmpty() } }
                     ?: return@guarded fail(c, "delete_dialog_not_shown")
@@ -338,17 +358,19 @@ class ActionDriver(
             ?: svc.back()
     }
 
-    override fun forwardMessage(from: Target, needle: String, to: Target): JSONObject =
+    override fun forwardMessage(from: Target, needle: String, to: Target, time: String?): JSONObject =
         act("forward_message", from) { c, digits ->
             c.out.put("needle", needle)
                 .put("to_contact", if (to is Target.Self) "self" else (to as Target.Number).digits)
             val toDigits = digitsFor(to) ?: return@act c.out.put("ok", false).put("error", "self_number_not_set")
             guarded(c) {
                 if (!openChat(c, from, digits)) return@guarded fail(c, "chat_not_opened")
+                val fromTitle = snap(c.svc)?.walk()?.firstOrNull { it.shortId == "conversation_contact_name" }
+                    ?.let { it.text.ifEmpty { it.desc } }
                 val countBefore = snap(c.svc)?.let { MessageFinder.count(it, needle) } ?: 0
-                val m = selectMessage(c, needle, null) ?: return@guarded fail(c, "message_not_found")
+                val m = selectMessage(c, needle, null, time) ?: return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.FORWARD)) return@guarded fail(c, "forward_button_not_found")
-                val picker = waitFor(6_000) { if (snap(c.svc)?.walk()?.any { it.shortId == "contactpicker_row_container" || it.shortId == "menuitem_search" } == true) true else null }
+                val picker = waitFor(6_000) { if (pickerVisible(c.svc)) true else null }
                     ?: return@guarded fail(c, "forward_picker_not_shown")
                 // search for the destination by number, then tap the matching row
                 val search = waitFor(3_000) { findSearchButton(c.svc) } ?: return@guarded fail(c, "picker_search_not_found")
@@ -370,9 +392,18 @@ class ActionDriver(
                 c.out.put("send_pressed", true).put("picker_shown", picker)
                 val ok = waitFor(12_000) {
                     val root = snap(c.svc) ?: return@waitFor null
-                    if (root.walk().none { it.shortId == "list" }) return@waitFor null
-                    if (from == to && MessageFinder.count(root, m.text) > countBefore) true
-                    else if (from != to) true else null
+                    if (root.walk().none { it.shortId == "list" } || root.walk().none { it.shortId == "entry" }) return@waitFor null
+                    val header = root.walk().firstOrNull { it.shortId == "conversation_contact_name" }
+                    val status = root.walk().firstOrNull { it.shortId == "conversation_contact_status" }?.text
+                    val h = header?.text?.ifEmpty { header.desc }
+                    val toOk = ChatMatch.headerMatches(h, status, to, selfDigits())
+                    val leftSource = from != to && h != null && fromTitle != null && h != fromTitle
+                    if (from == to) {
+                        if (MessageFinder.count(root, m.text) > countBefore) true else null
+                    } else {
+                        if (!toOk && !leftSource) return@waitFor null
+                        if (MessageFinder.messages(root).any { ActionLabels.norm(it.text) == ActionLabels.norm(m.text) }) true else null
+                    }
                 }
                 c.out.put("ok", ok == true)
                 if (from == to) c.out.put("copies_before", countBefore).put("copies_after", snap(c.svc)?.let { MessageFinder.count(it, m.text) } ?: -1)
@@ -386,13 +417,37 @@ class ActionDriver(
             ActionLabels.matches(n.contentDescription?.toString(), ActionLabels.SEARCH) && n.isVisibleToUser
         }
 
+    private fun pickerVisible(svc: WaAccessibilityService): Boolean =
+        snap(svc)?.walk()?.any { it.shortId == "contactpicker_row_container" || it.shortId == "menuitem_search" } == true
+
     private fun pickerRow(root: UiNode?, to: Target): Pair<Int, Int>? {
         root ?: return null
-        for (r in root.walk().filter { it.shortId == "contactpicker_row_container" }) {
+        val rows = root.walk().filter { it.shortId == "contactpicker_row_container" }.toList()
+        fun center(r: UiNode) = ((r.left + r.right) / 2) to ((r.top + r.bottom) / 2)
+        fun blob(r: UiNode) = r.walk().joinToString(" ") { it.text + " " + it.desc }
+        val matched = rows.filter { r ->
             val name = r.walk().firstOrNull { it.shortId == "contactpicker_row_name" }?.text.orEmpty()
-            if (ChatMatch.rowMatches(name, r.desc, to)) return ((r.left + r.right) / 2) to ((r.top + r.bottom) / 2)
+            ChatMatch.rowMatches(name, blob(r), to)
         }
+        if (matched.size == 1) return center(matched[0])
+        // After typing the full number, a single leftover row is the search hit (may be a saved name).
+        if (matched.isEmpty() && rows.size == 1) return center(rows[0])
         return null
+    }
+
+    private fun matchingRow(root: UiNode, m: MessageRef): UiNode? =
+        root.walk().filter { it.shortId.startsWith("conversation_row_") }.firstOrNull { row ->
+            row.walk().any { it.shortId == "message_text" && ActionLabels.norm(it.text) == ActionLabels.norm(m.text) } &&
+                (m.time.isEmpty() || row.walk().any { it.shortId == "date" && it.text.trim() == m.time.trim() })
+        }
+
+    /** Vertical bands we must not tap when aiming at the reaction bar (toolbar / compose). */
+    private fun forbiddenTapBands(svc: WaAccessibilityService): List<IntRange> {
+        val root = snap(svc) ?: return emptyList()
+        val bands = ArrayList<IntRange>()
+        root.walk().firstOrNull { it.shortId == "action_mode_bar" }?.let { bands.add(it.top..it.bottom) }
+        root.walk().firstOrNull { it.shortId == "entry" }?.let { bands.add((it.top - 24)..(it.bottom + 24)) }
+        return bands
     }
 
     override fun archiveChat(target: Target, unarchive: Boolean): JSONObject =
@@ -405,19 +460,22 @@ class ActionDriver(
                 relay.guard.busyReason()?.let { throw LiveCall(it) }
                 if (!c.svc.longPress(row.first, row.second)) return@guarded fail(c, "long_press_failed")
                 val labels = if (unarchive) ActionLabels.UNARCHIVE else ActionLabels.ARCHIVE
-                val btn = waitFor(4_000) {
-                    findAt(c.svc, "menuitem_conversations_archive")
-                        ?: toolbarButton(c.svc, labels)
-                } ?: return@guarded fail(c, "archive_button_not_found")
-                try {
-                    val d = btn.contentDescription?.toString()
-                    c.out.put("button_label", d ?: JSONObject.NULL)
-                    if (d != null && !ActionLabels.matches(d, labels)) {
-                        return@guarded fail(c, if (unarchive) "chat_is_not_archived" else "chat_already_archived", d)
+                val idBtn = waitFor(4_000) { findAt(c.svc, "menuitem_conversations_archive") }
+                if (idBtn != null) {
+                    try {
+                        val d = idBtn.contentDescription?.toString()
+                        c.out.put("button_label", d ?: JSONObject.NULL)
+                        if (d != null && !ActionLabels.matches(d, labels)) {
+                            return@guarded fail(c, if (unarchive) "chat_is_not_archived" else "chat_already_archived", d)
+                        }
+                        if (!c.svc.click(idBtn)) return@guarded fail(c, "archive_click_failed")
+                    } finally {
+                        recycleQuietly(idBtn)
                     }
-                    if (!c.svc.click(btn)) return@guarded fail(c, "archive_click_failed")
-                } finally {
-                    recycleQuietly(btn)
+                } else {
+                    val xy = waitFor(1_000) { toolbarHit(c.svc, labels) }
+                        ?: return@guarded fail(c, "archive_button_not_found")
+                    if (!c.svc.tapCenter(xy)) return@guarded fail(c, "archive_click_failed")
                 }
                 c.out.put("action_pressed", true)
                 if (unarchive) {
@@ -446,14 +504,15 @@ class ActionDriver(
 
     private fun chatRow(root: UiNode?, target: Target): Pair<Int, Int>? {
         root ?: return null
-        for (r in root.walk().filter { it.shortId == "contact_row_container" }) {
+        val rows = root.walk().filter { it.shortId == "contact_row_container" }.toList()
+        val matched = rows.filter { r ->
             val name = r.walk().firstOrNull { it.shortId == "conversations_row_contact_name" }
-            val label = name?.text.orEmpty()
-            if (ChatMatch.rowMatches(label, name?.desc.orEmpty(), target)) {
-                return ((r.left + r.right) / 2) to ((r.top + r.bottom) / 2)
-            }
+            val blob = r.walk().joinToString(" ") { it.text + " " + it.desc }
+            ChatMatch.rowMatches(name?.text.orEmpty(), blob, target)
         }
-        return null
+        if (matched.size != 1) return null
+        val r = matched[0]
+        return ((r.left + r.right) / 2) to ((r.top + r.bottom) / 2)
     }
 
     private fun toChatList(svc: WaAccessibilityService): Boolean {

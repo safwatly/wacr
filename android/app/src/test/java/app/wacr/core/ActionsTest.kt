@@ -126,4 +126,32 @@ class ActionsTest {
         // the plain allowlist stays permissive when empty
         assertTrue(Targets.allowed(Target.Number("201000000000"), emptyList()))
     }
+
+    @Test fun containsFallbackIsAmbiguousWhenSeveralMatch() {
+        assertTrue(MessageFinder.locate(chat, "wacr act") is LocateResult.Ambiguous)
+        assertNull(MessageFinder.find(chat, "wacr act"))
+        val unique = MessageFinder.locate(chat, "plus more")
+        assertTrue(unique is LocateResult.Found)
+        assertEquals("Wacr Act A plus more", (unique as LocateResult.Found).message.text)
+    }
+
+    @Test fun timeDisambiguatesExactDuplicates() {
+        val early = MessageFinder.locate(chat, "wacr act A", time = "10:05")
+        assertEquals("10:05", (early as LocateResult.Found).message.time)
+    }
+
+    @Test fun digitsMatchRejectsShortOrLooseOverlap() {
+        assertTrue(ChatMatch.digitsMatch("+20 127 790 3148", "201277903148"))
+        assertTrue(ChatMatch.digitsMatch("1277903148", "201277903148")) // 10-digit national suffix
+        assertFalse(ChatMatch.digitsMatch("77903148", "201277903148")) // only 8 shared digits
+        assertFalse(ChatMatch.digitsMatch("Hossam", "201277903148"))
+        assertFalse(ChatMatch.rowMatches("Bob 20127790 and 3148", "preview 201277903149", Target.Number("201277903148")))
+    }
+
+    @Test fun openedIntendedAcceptsNamedHeaderChange() {
+        assertEquals(true, ChatMatch.openedIntended("+20 127 790 3148", null, Target.Number("201277903148"), "", "Hossam"))
+        assertEquals(true, ChatMatch.openedIntended("Hossam", "online", Target.Number("201277903148"), "", "Alice"))
+        assertNull(ChatMatch.openedIntended("Hossam", "online", Target.Number("201277903148"), "", "Hossam"))
+        assertEquals(true, ChatMatch.openedIntended("@safwatly (You)", "Message yourself", Target.Self, "", null))
+    }
 }

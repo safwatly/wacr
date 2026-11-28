@@ -30,12 +30,12 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
     private val ui = Executors.newSingleThreadExecutor()
     private val driver = ActionDriver(ctx, relay, ::pause, ::cancelled)
 
-    override fun replyToMessage(target: Target, needle: String, text: String) = onUi(150) { driver.replyToMessage(target, needle, text) }
-    override fun reactToMessage(target: Target, needle: String, emoji: String) = onUi(90) { driver.reactToMessage(target, needle, emoji) }
-    override fun editOutgoing(target: Target, needle: String, text: String) = onUi(120) { driver.editOutgoing(target, needle, text) }
-    override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean) =
-        onUi(90) { driver.deleteOutgoing(target, needle, forMe, forMeOk) }
-    override fun forwardMessage(from: Target, needle: String, to: Target) = onUi(150) { driver.forwardMessage(from, needle, to) }
+    override fun replyToMessage(target: Target, needle: String, text: String, time: String?) = onUi(150) { driver.replyToMessage(target, needle, text, time) }
+    override fun reactToMessage(target: Target, needle: String, emoji: String, time: String?) = onUi(90) { driver.reactToMessage(target, needle, emoji, time) }
+    override fun editOutgoing(target: Target, needle: String, text: String, time: String?) = onUi(120) { driver.editOutgoing(target, needle, text, time) }
+    override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String?) =
+        onUi(90) { driver.deleteOutgoing(target, needle, forMe, forMeOk, time) }
+    override fun forwardMessage(from: Target, needle: String, to: Target, time: String?) = onUi(150) { driver.forwardMessage(from, needle, to, time) }
     override fun archiveChat(target: Target, unarchive: Boolean) = onUi(90) { driver.archiveChat(target, unarchive) }
 
     private fun <T> onUi(timeoutS: Long, f: () -> T): T {

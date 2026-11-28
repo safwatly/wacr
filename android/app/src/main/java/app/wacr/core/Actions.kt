@@ -6,15 +6,15 @@ import java.text.Normalizer
 /** Message-level and chat-level actions beyond send. Implemented over the accessibility service. */
 interface ActionBackend {
     /** Quote the message matching [needle] and send [text] as the reply. Sets send_pressed. */
-    fun replyToMessage(target: Target, needle: String, text: String): JSONObject
+    fun replyToMessage(target: Target, needle: String, text: String, time: String? = null): JSONObject
     /** React to the message matching [needle] with [emoji]. Sets action_pressed. */
-    fun reactToMessage(target: Target, needle: String, emoji: String): JSONObject
+    fun reactToMessage(target: Target, needle: String, emoji: String, time: String? = null): JSONObject
     /** Replace the text of one of our own recent messages. Sets send_pressed. */
-    fun editOutgoing(target: Target, needle: String, text: String): JSONObject
+    fun editOutgoing(target: Target, needle: String, text: String, time: String? = null): JSONObject
     /** Delete a message. [forMe] forces delete-for-me; [forMeOk] allows falling back to it. Sets action_pressed. */
-    fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean): JSONObject
+    fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String? = null): JSONObject
     /** Forward the message matching [needle] in [from] to [to]. Sets send_pressed. */
-    fun forwardMessage(from: Target, needle: String, to: Target): JSONObject
+    fun forwardMessage(from: Target, needle: String, to: Target, time: String? = null): JSONObject
     /** Archive or unarchive the chat with [target]. Sets action_pressed. */
     fun archiveChat(target: Target, unarchive: Boolean): JSONObject
 }
@@ -63,6 +63,12 @@ data class MessageRef(
     val centerY: Int get() = (top + bottom) / 2
 }
 
+sealed class LocateResult {
+    data class Found(val message: MessageRef) : LocateResult()
+    object None : LocateResult()
+    object Ambiguous : LocateResult()
+}
+
 object MessageFinder {
     private fun isRow(n: UiNode): Boolean {
         val s = n.shortId
@@ -88,17 +94,30 @@ object MessageFinder {
     }
 
     /**
-     * Newest message whose text equals [needle], else the newest that contains it (case-insensitive).
+     * Locate the message matching [needle].
+     * Exact text matches: the newest exact match wins.
+     * Contains fallback: only if exactly one visible message contains the needle (no exact match).
+     * Several contains-only hits are [LocateResult.Ambiguous] so we never long-press the wrong bubble.
      * [time] (e.g. "19:50") narrows to that timestamp, [outgoing] to our own / incoming messages.
      */
-    fun find(root: UiNode, needle: String, time: String? = null, outgoing: Boolean? = null): MessageRef? {
+    fun locate(root: UiNode, needle: String, time: String? = null, outgoing: Boolean? = null): LocateResult {
         val n = ActionLabels.norm(needle)
-        if (n.isEmpty()) return null
+        if (n.isEmpty()) return LocateResult.None
         var all = messages(root)
         if (outgoing != null) all = all.filter { it.outgoing == outgoing }
         if (!time.isNullOrBlank()) all = all.filter { it.time.trim() == time.trim() }
-        return all.lastOrNull { ActionLabels.norm(it.text) == n } ?: all.lastOrNull { n in ActionLabels.norm(it.text) }
+        val exact = all.filter { ActionLabels.norm(it.text) == n }
+        if (exact.isNotEmpty()) return LocateResult.Found(exact.last())
+        val contains = all.filter { n in ActionLabels.norm(it.text) }
+        return when (contains.size) {
+            0 -> LocateResult.None
+            1 -> LocateResult.Found(contains[0])
+            else -> LocateResult.Ambiguous
+        }
     }
+
+    fun find(root: UiNode, needle: String, time: String? = null, outgoing: Boolean? = null): MessageRef? =
+        (locate(root, needle, time, outgoing) as? LocateResult.Found)?.message
 
     fun count(root: UiNode, needle: String): Int {
         val n = ActionLabels.norm(needle)
@@ -140,10 +159,7 @@ object EmojiBar {
 object ChatMatch {
     fun rowMatches(name: String, desc: String, target: Target): Boolean = when (target) {
         Target.Self -> ActionLabels.isSelfMarker(name) || ActionLabels.isSelfMarker(desc)
-        is Target.Number -> {
-            val d = (name + " " + desc).filter { it.isDigit() }
-            d.length >= 8 && (d.contains(target.digits) || target.digits.endsWith(d))
-        }
+        is Target.Number -> digitsMatch(name + " " + desc, target.digits)
     }
 
     /** True if a conversation header proves this is the chat for [target]. */
@@ -151,11 +167,46 @@ object ChatMatch {
         val h = header.orEmpty()
         return when (target) {
             Target.Self -> ActionLabels.isSelfMarker(h) || ActionLabels.isSelfMarker(status) ||
-                (selfDigits.isNotEmpty() && h.filter { it.isDigit() }.endsWith(selfDigits))
-            is Target.Number -> {
-                val d = h.filter { it.isDigit() }
-                d.length >= 8 && (d == target.digits || target.digits.endsWith(d) || d.endsWith(target.digits))
-            }
+                (selfDigits.isNotEmpty() && digitsMatch(h + " " + status.orEmpty(), selfDigits))
+            is Target.Number -> digitsMatch(h + " " + status.orEmpty(), target.digits)
         }
+    }
+
+    /**
+     * After a whatsapp://send intent: true = this is the intended chat, false = a different chat,
+     * null = still waiting. A header change with no digits is accepted: saved contacts show a name.
+     */
+    fun openedIntended(header: String?, status: String?, target: Target, selfDigits: String, beforeHeader: String?): Boolean? {
+        val h = header?.trim()?.ifEmpty { null } ?: return null
+        if (headerMatches(h, status, target, selfDigits)) return true
+        if (beforeHeader != null && h != beforeHeader) return true
+        return null
+    }
+
+    /**
+     * Compare a displayed string with a target number. Digit runs and formatted phone chunks
+     * are tested separately so two short numbers in a row are not concatenated into a false hit.
+     * A suffix match is allowed only when the shared tail is at least 10 digits.
+     */
+    fun digitsMatch(displayed: String, targetDigits: String): Boolean {
+        if (targetDigits.length < 8) return false
+        return digitCandidates(displayed).any { d ->
+            d == targetDigits || (minOf(d.length, targetDigits.length) >= 10 && (d.endsWith(targetDigits) || targetDigits.endsWith(d)))
+        }
+    }
+
+    private val PHONE_CHUNK = Regex("""\+?\d[\d\s\-().]{6,}\d""")
+    private val LONG_RUN = Regex("""\d{8,}""")
+
+    internal fun digitCandidates(displayed: String): List<String> {
+        val out = ArrayList<String>()
+        val compact = displayed.filter { it.isDigit() }
+        if (displayed.count { it.isLetter() } == 0 && compact.length >= 8) out.add(compact)
+        for (m in PHONE_CHUNK.findAll(displayed)) {
+            val d = m.value.filter { it.isDigit() }
+            if (d.length >= 8) out.add(d)
+        }
+        for (m in LONG_RUN.findAll(displayed)) out.add(m.value)
+        return out.distinct()
     }
 }

@@ -72,9 +72,11 @@ CLI output (`transport: "android-app"`).
 
 Message actions long-press the bubble through the accessibility service (`dispatchGesture`), so the
 service must be enabled. They locate the message by text on screen (scrolling up a few screens if
-needed) and match menu entries by exact label in English and Arabic, with view ids first. They count
-against the same rate limit as sends, take the same call guard and allowlist, and verify the result on
-screen before returning `ok`. `delete_chat` is still a stub.
+needed): an exact match uses the newest copy, a contains-match is used only when it is unique, and
+several contains-only hits return `ambiguous_message`. Pass `"time":"19:50"` to pick one of several
+identical messages. Menu entries are matched by exact label in English and Arabic, with view ids first,
+and only inside the selection bar. They count against the same rate limit as sends, take the same call
+guard and allowlist, and verify the result on screen before returning `ok`. `delete_chat` is still a stub.
 
 ```bash
 TOKEN=…; PHONE=http://127.0.0.1:8765

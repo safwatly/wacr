@@ -176,6 +176,8 @@ class ApiRouter(
         return n
     }
 
+    private fun timeOf(b: JSONObject): String? = b.optString("time").trim().ifEmpty { null }
+
     private fun text(b: JSONObject): String {
         val t = b.optString("text")
         if (t.isBlank()) throw BadRequest("missing_text")
@@ -201,32 +203,32 @@ class ApiRouter(
 
     private fun replyToMessage(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b); val x = text(b)
-        return action(t) { it.replyToMessage(t, n, x) }
+        return action(t) { it.replyToMessage(t, n, x, timeOf(b)) }
     }
 
     private fun reactToMessage(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b)
         val e = b.optString("emoji").trim()
         if (e.isEmpty()) throw BadRequest("missing_emoji")
-        if (e.length > 16) throw BadRequest("bad_emoji")
-        return action(t) { it.reactToMessage(t, n, e) }
+        if (!EmojiBar.supported(e)) throw BadRequest("emoji_not_supported")
+        return action(t) { it.reactToMessage(t, n, e, timeOf(b)) }
     }
 
     private fun editOutgoing(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b); val x = text(b)
-        return action(t) { it.editOutgoing(t, n, x) }
+        return action(t) { it.editOutgoing(t, n, x, timeOf(b)) }
     }
 
     private fun deleteOutgoing(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b)
         val forMe = b.optBoolean("for_me")
         val forMeOk = b.optBoolean("for_me_ok") || b.optBoolean("for_me") || b.optBoolean("for-me-ok")
-        return action(t) { it.deleteOutgoing(t, n, forMe, forMeOk) }
+        return action(t) { it.deleteOutgoing(t, n, forMe, forMeOk, timeOf(b)) }
     }
 
     private fun forwardMessage(b: JSONObject): ApiResponse {
         val from = contact(b, "from_contact"); val to = contact(b, "to_contact"); val n = needle(b)
-        return action(from, to, strictFrom = 1) { it.forwardMessage(from, n, to) }
+        return action(from, to, strictFrom = 1) { it.forwardMessage(from, n, to, timeOf(b)) }
     }
 
     private fun archiveChat(b: JSONObject): ApiResponse {

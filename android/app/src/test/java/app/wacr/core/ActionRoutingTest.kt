@@ -24,13 +24,13 @@ class ActionRoutingTest {
         override fun notifications() = JSONObject().put("ok", true)
         override fun reply(chatKey: String, text: String) = JSONObject().put("ok", true)
         override fun replyWho(chatKey: String): String? = null
-        override fun replyToMessage(target: Target, needle: String, text: String): JSONObject { calls += "reply:${target.s()}:$needle:$text"; return result }
-        override fun reactToMessage(target: Target, needle: String, emoji: String): JSONObject { calls += "react:${target.s()}:$needle:$emoji"; return result }
-        override fun editOutgoing(target: Target, needle: String, text: String): JSONObject { calls += "edit:${target.s()}:$needle:$text"; return result }
-        override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean): JSONObject {
+        override fun replyToMessage(target: Target, needle: String, text: String, time: String?): JSONObject { calls += "reply:${target.s()}:$needle:$text:${time ?: ""}"; return result }
+        override fun reactToMessage(target: Target, needle: String, emoji: String, time: String?): JSONObject { calls += "react:${target.s()}:$needle:$emoji"; return result }
+        override fun editOutgoing(target: Target, needle: String, text: String, time: String?): JSONObject { calls += "edit:${target.s()}:$needle:$text"; return result }
+        override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String?): JSONObject {
             calls += "delete:${target.s()}:$needle:$forMe:$forMeOk"; return result
         }
-        override fun forwardMessage(from: Target, needle: String, to: Target): JSONObject { calls += "forward:${from.s()}:$needle:${to.s()}"; return result }
+        override fun forwardMessage(from: Target, needle: String, to: Target, time: String?): JSONObject { calls += "forward:${from.s()}:$needle:${to.s()}"; return result }
         override fun archiveChat(target: Target, unarchive: Boolean): JSONObject { calls += "archive:${target.s()}:$unarchive"; return result }
     }
 
@@ -49,7 +49,7 @@ class ActionRoutingTest {
         now += 100_000
         assertEquals(200, post("/edit_outgoing", self).status)
         assertEquals(
-            listOf("reply:Self:hi:yo", "react:Self:hi:👍", "edit:Self:hi:yo"),
+            listOf("reply:Self:hi:yo:", "react:Self:hi:👍", "edit:Self:hi:yo"),
             fake.calls,
         )
     }
@@ -74,6 +74,7 @@ class ActionRoutingTest {
         assertEquals(400, post("/react_to_message", """{"contact":"self","needle":"a"}""").status)
         assertEquals(400, post("/edit_outgoing", """{"needle":"a","text":"b"}""").status)
         assertEquals(400, post("/forward_message", """{"from_contact":"self","needle":"a"}""").status)
+        assertEquals("emoji_not_supported", post("/react_to_message", """{"contact":"self","needle":"a","emoji":"🎉"}""").body.getString("error"))
         assertEquals(400, post("/archive_chat", "not json").status)
         assertEquals(400, post("/archive_chat", """{"contact":"Some Name"}""").status)
         assertTrue(fake.calls.isEmpty())
