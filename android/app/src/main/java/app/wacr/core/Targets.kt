@@ -30,4 +30,17 @@ object Targets {
         val d = (t as Target.Number).digits
         return list.any { it == d }
     }
+
+    /**
+     * Allowlist for a notification reply. Empty allowlist = any chat.
+     * When a list is set, the chat's "who" must resolve to one of those numbers (exact digits).
+     * A name with no digits is refused: we cannot prove it is an allowed number.
+     */
+    fun allowedReply(who: String?, allow: Collection<String>): Boolean {
+        val list = allow.map { a -> a.filter { it.isDigit() } }.filter { it.isNotEmpty() }
+        if (list.isEmpty()) return true
+        val digits = (who ?: "").filter { it.isDigit() }
+        if (digits.length < 8) return false
+        return list.any { it == digits }
+    }
 }

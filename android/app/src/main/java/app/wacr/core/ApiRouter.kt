@@ -2,8 +2,10 @@ package app.wacr.core
 
 import org.json.JSONException
 import org.json.JSONObject
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** What the phone side can do. The Android implementation drives WhatsApp; tests use a fake. */
 interface Backend {
@@ -15,6 +17,8 @@ interface Backend {
     fun notifications(): JSONObject
     /** Quick reply through the notification's RemoteInput. "send_pressed" as above. */
     fun reply(chatKey: String, text: String): JSONObject
+    /** Display name or number for a live reply target, or null if that chat_key is gone. */
+    fun replyWho(chatKey: String): String?
 }
 
 /** Returns null when no call is active, else a short reason (e.g. "call_state=2", "audio_mode=3"). */
@@ -36,6 +40,8 @@ class ApiRouter(
     private val allowlist: () -> Collection<String>,
     private val maxPdfBytes: Int = 16 * 1024 * 1024,
 ) {
+    private val sending = AtomicBoolean(false)
+
     fun handle(method: String, path: String, query: Map<String, String>, authHeader: String?, body: String?): ApiResponse {
         val p = path.trimEnd('/').ifEmpty { "/" }
         if (!authorized(authHeader)) return err(401, "unauthorized")
@@ -62,8 +68,8 @@ class ApiRouter(
     private fun authorized(h: String?): Boolean {
         val t = token()
         if (t.length < 16 || h == null || !h.startsWith("Bearer ")) return false
-        val given = h.removePrefix("Bearer ").trim().toByteArray()
-        return MessageDigest.isEqual(given, t.toByteArray())
+        val given = h.removePrefix("Bearer ").trim().toByteArray(StandardCharsets.UTF_8)
+        return MessageDigest.isEqual(given, t.toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun chatList(q: Map<String, String>): ApiResponse {
@@ -85,14 +91,29 @@ class ApiRouter(
         }
     }
 
+    private fun withSendLock(block: () -> ApiResponse): ApiResponse {
+        if (!sending.compareAndSet(false, true)) {
+            return ApiResponse(
+                429,
+                JSONObject().put("ok", false).put("error", "SEND_IN_PROGRESS").put("retry_after_s", 5),
+            )
+        }
+        try {
+            return block()
+        } finally {
+            sending.set(false)
+        }
+    }
+
     private fun sendText(b: JSONObject): ApiResponse {
         val target = Targets.parse(b.optString("contact"))
         val text = b.optString("text")
         if (text.isBlank()) throw BadRequest("missing_text")
         if (text.length > 4000) throw BadRequest("text_too_long")
-        preflight(target)?.let { return it }
-        val r = backend.sendText(target, text)
-        return finish(r)
+        return withSendLock {
+            preflight(target)?.let { return@withSendLock it }
+            finish(backend.sendText(target, text))
+        }
     }
 
     private fun sendPdf(b: JSONObject): ApiResponse {
@@ -109,8 +130,10 @@ class ApiRouter(
         }
         if (bytes.size > maxPdfBytes) return err(413, "file_too_large")
         if (bytes.size < 5 || String(bytes, 0, 5, Charsets.US_ASCII) != "%PDF-") throw BadRequest("not_a_pdf")
-        preflight(target)?.let { return it }
-        return finish(backend.sendPdf(target, name, bytes))
+        return withSendLock {
+            preflight(target)?.let { return@withSendLock it }
+            finish(backend.sendPdf(target, name, bytes))
+        }
     }
 
     private fun reply(b: JSONObject): ApiResponse {
@@ -118,14 +141,19 @@ class ApiRouter(
         val text = b.optString("text")
         if (key.isEmpty()) throw BadRequest("missing_chat_key")
         if (text.isBlank()) throw BadRequest("missing_text")
-        when (val d = limiter.check()) {
-            is RateDecision.Denied -> return ApiResponse(
-                429,
-                JSONObject().put("ok", false).put("error", d.error).put("retry_after_s", d.retryAfterS),
-            )
-            RateDecision.Ok -> {}
+        return withSendLock {
+            guard.busyReason()?.let { return@withSendLock busy(it) }
+            val who = backend.replyWho(key)
+            if (!Targets.allowedReply(who, allowlist())) return@withSendLock err(403, "target_not_allowed")
+            when (val d = limiter.check()) {
+                is RateDecision.Denied -> return@withSendLock ApiResponse(
+                    429,
+                    JSONObject().put("ok", false).put("error", d.error).put("retry_after_s", d.retryAfterS),
+                )
+                RateDecision.Ok -> {}
+            }
+            finish(backend.reply(key, text))
         }
-        return finish(backend.reply(key, text))
     }
 
     private fun finish(r: JSONObject): ApiResponse {

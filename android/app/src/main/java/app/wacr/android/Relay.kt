@@ -83,6 +83,10 @@ class Relay private constructor(private val app: Context) {
             lastWebhookStatus = "missing webhook url or key"
             return false
         }
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            lastWebhookStatus = "webhook url must be http or https"
+            return false
+        }
         return try {
             val c = URL(url).openConnection() as HttpURLConnection
             c.requestMethod = "POST"

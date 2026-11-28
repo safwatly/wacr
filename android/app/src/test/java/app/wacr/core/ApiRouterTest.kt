@@ -7,6 +7,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneOffset
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ApiRouterTest {
     private val token = "0123456789abcdef0123456789abcdef"
@@ -33,10 +35,12 @@ class ApiRouterTest {
             return JSONObject().put("ok", true).put("chats", org.json.JSONArray())
         }
         override fun notifications() = JSONObject().put("ok", true)
+        var replyWho: String? = "15550001111"
         override fun reply(chatKey: String, text: String): JSONObject {
             calls += "reply:$chatKey"
             return JSONObject().put("ok", true).put("send_pressed", true)
         }
+        override fun replyWho(chatKey: String): String? = replyWho
     }
 
     private val fake = Fake()
@@ -90,7 +94,8 @@ class ApiRouterTest {
         assertEquals("LIVE_CALL", r.body.getString("error"))
         assertEquals(409, call("GET", "/scrape_chat_list", q = mapOf("launch" to "1")).status)
         assertEquals(200, call("GET", "/scrape_chat_list").status) // read of current screen only
-        assertTrue(fake.calls.none { it.startsWith("text") })
+        assertEquals(409, call("POST", "/reply", """{"chat_key":"k","text":"hi"}""").status)
+        assertTrue(fake.calls.none { it.startsWith("text") || it.startsWith("reply") })
     }
 
     @Test fun titlesAndAllowlist() {
@@ -127,5 +132,39 @@ class ApiRouterTest {
         val res = r.handle("GET", "/health", emptyMap(), auth, null)
         assertEquals(500, res.status)
         assertFalse(res.body.getBoolean("ok"))
+    }
+
+    @Test fun replyHonoursAllowlist() {
+        allow = listOf("15550001111")
+        fake.replyWho = "15550009999"
+        assertEquals(403, call("POST", "/reply", """{"chat_key":"k","text":"hi"}""").status)
+        fake.replyWho = "Alice"
+        assertEquals(403, call("POST", "/reply", """{"chat_key":"k","text":"hi"}""").status)
+        fake.replyWho = "15550001111"
+        assertEquals(200, call("POST", "/reply", """{"chat_key":"k","text":"hi"}""").status)
+    }
+
+    @Test fun overlappingSendsAreRefused() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blocking = object : Backend by fake {
+            override fun sendText(target: Target, text: String): JSONObject {
+                entered.countDown()
+                release.await()
+                return JSONObject().put("ok", true).put("send_pressed", true)
+            }
+            override fun replyWho(chatKey: String) = fake.replyWho
+        }
+        val r = ApiRouter({ token }, blocking, { busy }, limiter, { allow })
+        val body = """{"contact":"15550001111","text":"x"}"""
+        val first = Thread { r.handle("POST", "/send_to_contact", emptyMap(), auth, body) }
+        first.start()
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        val r2 = r.handle("POST", "/send_to_contact", emptyMap(), auth, body)
+        assertEquals(429, r2.status)
+        assertEquals("SEND_IN_PROGRESS", r2.body.getString("error"))
+        release.countDown()
+        first.join(5_000)
+        assertFalse(first.isAlive)
     }
 }

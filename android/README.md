@@ -41,7 +41,14 @@ echo "sdk.dir=$HOME/android-sdk" > local.properties   # needs platforms;android-
 
 The API listens on `127.0.0.1:8765` by default, so only apps on the phone can reach it. To call it from
 another machine, set the bind address to the phone's private VPN or LAN address (or `0.0.0.0`). The API
-is plain HTTP: keep it on a private network.
+is plain HTTP: keep it on a private network. Only numeric addresses (and `localhost`) are accepted.
+To change the bind address without the settings UI, from adb:
+
+```bash
+adb shell am start -n app.wacr/.android.BindHostActivity --es bind_host 127.0.0.1
+```
+
+That activity is not exported; other apps cannot start it. The launcher activity ignores bind extras.
 
 ## API
 
@@ -65,16 +72,20 @@ curl -s -H "Authorization: Bearer $TOKEN" -d '{"contact":"self","text":"test"}' 
 
 Errors: `401 unauthorized`, `400 title_not_supported` (chat names are not resolved, only numbers or
 `self`), `400 not_implemented` (non-PDF files, captions), `403 target_not_allowed`, `409 LIVE_CALL`,
-`429 SEND_TOO_SOON` / `DAILY_CAP` with `retry_after_s`, `502` when WhatsApp did not confirm the send.
+`429 SEND_TOO_SOON` / `DAILY_CAP` / `SEND_IN_PROGRESS` with `retry_after_s`, `502` when WhatsApp did
+not confirm the send. A send that cannot prove it opened the intended chat returns `chat_not_verified`.
 
 ## Safety
 
-- **Call guard.** Every UI action is refused while a cellular call is ringing or active
-  (`TelephonyManager`) or any app holds a call audio mode (catches WhatsApp and other VoIP calls). It is
-  checked before opening the chat and again right before tapping Send. No phone-state permission = busy.
+- **Call guard.** Every send, PDF, quick reply, and chat-list launch is refused while a cellular call
+  is ringing or active (`TelephonyManager`) or any app holds a call audio mode (catches WhatsApp and
+  other VoIP calls). It is checked before opening the chat and again right before tapping Send. No
+  phone-state permission = busy. A second send while one is still in flight is refused (`SEND_IN_PROGRESS`).
 - **Slow by default.** At least 90 s between sends (floor 10 s) and 30 sends a day. Quick replies count
   too. WhatsApp restricts accounts that look automated, and repeated restrictions can end in a ban.
-- **Allowlist.** Set *Allowed numbers* to pin who may receive anything. `self` is always allowed.
+- **Allowlist.** Set *Allowed numbers* to pin who may receive anything, including notification
+  replies (the chat's number must match; a name with no digits is refused). `self` is always allowed
+  for `/send_to_contact`.
 - **Existing chats.** `whatsapp://send` will open a chat with any number, including one you never
   talked to. Starting new chats from automation is a classic restriction trigger. Don't.
 - **No picker tapping.** If WhatsApp shows a contact picker for a PDF instead of the chat, wacr stops

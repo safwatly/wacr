@@ -2,6 +2,8 @@ package app.wacr.android
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.wacr.core.BindHosts
+import app.wacr.core.WA_PKGS
 import java.security.SecureRandom
 
 /** All user settings. Nothing here ships with a value that points at a real host, number or key. */
@@ -10,14 +12,18 @@ class Config(ctx: Context) {
 
     var webhookUrl: String
         get() = p.getString("webhook_url", "") ?: ""
-        set(v) = p.edit().putString("webhook_url", v.trim()).apply()
+        set(v) {
+            val t = v.trim()
+            val ok = t.isEmpty() || t.startsWith("https://") || t.startsWith("http://")
+            p.edit().putString("webhook_url", if (ok) t else "").apply()
+        }
     var webhookKey: String
         get() = p.getString("webhook_key", "") ?: ""
         set(v) = p.edit().putString("webhook_key", v.trim()).apply()
     /** 127.0.0.1 by default: only apps on the phone can reach the API until you choose an interface. */
     var bindHost: String
-        get() = p.getString("bind_host", "127.0.0.1") ?: "127.0.0.1"
-        set(v) = p.edit().putString("bind_host", v.trim().ifEmpty { "127.0.0.1" }).apply()
+        get() = BindHosts.normalize(p.getString("bind_host", "127.0.0.1"))
+        set(v) = p.edit().putString("bind_host", BindHosts.normalize(v)).apply()
     var port: Int
         get() = p.getInt("port", 8765)
         set(v) = p.edit().putInt("port", v.coerceIn(1024, 65535)).apply()
@@ -40,7 +46,10 @@ class Config(ctx: Context) {
         set(v) = p.edit().putString("self_number", v.filter { it.isDigit() }).apply()
     var waPackage: String
         get() = p.getString("wa_package", "com.whatsapp") ?: "com.whatsapp"
-        set(v) = p.edit().putString("wa_package", v.trim().ifEmpty { "com.whatsapp" }).apply()
+        set(v) {
+            val t = v.trim()
+            p.edit().putString("wa_package", if (t in WA_PKGS) t else "com.whatsapp").apply()
+        }
 
     /** Bearer token for the local API, made on first run. Only shown inside the app. */
     val token: String

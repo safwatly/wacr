@@ -7,7 +7,9 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
 import android.app.RemoteInput
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.FileProvider
+import app.wacr.android.WaAccessibilityService.Companion.recycleQuietly
 import app.wacr.core.Backend
 import app.wacr.core.ChatListParser
 import app.wacr.core.Payload
@@ -20,12 +22,21 @@ import java.net.URLEncoder
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** Drives WhatsApp through the accessibility service. One UI action at a time. */
 class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backend {
     private val ui = Executors.newSingleThreadExecutor()
 
-    private fun <T> onUi(timeoutS: Long, f: () -> T): T = ui.submit(Callable { f() }).get(timeoutS, TimeUnit.SECONDS)
+    private fun <T> onUi(timeoutS: Long, f: () -> T): T {
+        val fut = ui.submit(Callable { f() })
+        return try {
+            fut.get(timeoutS, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            fut.cancel(true)
+            throw e
+        }
+    }
 
     override fun health(): JSONObject {
         val pm = ctx.packageManager
@@ -59,6 +70,9 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
         return JSONObject().put("ok", true).put("chats", arr)
     }
 
+    override fun replyWho(chatKey: String): String? =
+        relay.recentChats().firstOrNull { it.chatKey == chatKey }?.who
+
     override fun reply(chatKey: String, text: String): JSONObject {
         val action = relay.replyFor(chatKey)
             ?: return JSONObject().put("ok", false).put("error", "no_reply_action")
@@ -85,8 +99,9 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
             val i = ctx.packageManager.getLaunchIntentForPackage(pkg)
                 ?: return@onUi JSONObject().put("error", "wa_not_installed")
             ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            SystemClock.sleep(2500)
+            pause(2500)
         }
+        cancelled()
         val root = svc.snapshot()
         val out = if (root == null || svc.rootPackage() != pkg) {
             JSONObject().put("error", "no_chat_list").put("sample", "WhatsApp is not in front")
@@ -108,17 +123,35 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
         val out = JSONObject().put("contact", if (target is Target.Self) "self" else digits)
             .put("resolved_title", if (target is Target.Self) "self" else digits)
             .put("text", text).put("transport", "android-app").put("aria", JSONObject.NULL).put("svgs", JSONObject.NULL)
+        var beforeTicks: List<String> = emptyList()
         try {
+            val beforeHeader = svc.conversationHeader(pkg)
             ctx.startActivity(intent)
-            val entry = waitFor(12_000) { svc.findById("$pkg:id/entry") }
-                ?: return@onUi fail(out, "chat_not_opened", svc)
-            if (entry.text?.toString()?.trim() != text.trim()) svc.setText(entry, text)
-            val before = svc.snapshot()?.let { TickParser.all(it) }.orEmpty()
-            relay.guard.busyReason()?.let { return@onUi fail(out.put("detail", it), "LIVE_CALL", svc) }
-            val send = waitFor(5_000) { svc.findSend(pkg) } ?: return@onUi fail(out, "no_send_button", svc)
-            if (!svc.click(send)) return@onUi fail(out, "send_click_failed", svc)
+            val entry = waitFor(12_000) {
+                if (svc.rootPackage() != pkg) null else svc.findById("$pkg:id/entry")
+            } ?: return@onUi fail(out, "chat_not_opened", svc)
+            try {
+                cancelled()
+                if (!confirmChat(svc, pkg, digits, text, entry, beforeHeader)) {
+                    return@onUi fail(out, "chat_not_verified", svc)
+                }
+                beforeTicks = svc.snapshot()?.let { TickParser.all(it) }.orEmpty()
+                relay.guard.busyReason()?.let { return@onUi fail(out.put("detail", it), "LIVE_CALL", svc) }
+                cancelled()
+                val send = waitFor(5_000) {
+                    if (svc.rootPackage() != pkg) null else svc.findSend(pkg)
+                } ?: return@onUi fail(out, "no_send_button", svc)
+                try {
+                    cancelled()
+                    if (!svc.click(send)) return@onUi fail(out, "send_click_failed", svc)
+                } finally {
+                    recycleQuietly(send)
+                }
+            } finally {
+                recycleQuietly(entry)
+            }
             out.put("send_pressed", true)
-            val (status, desc) = waitTick(svc, before, 15_000)
+            val (status, desc) = waitTick(svc, beforeTicks, 15_000)
             val delivered = TickParser.isDelivered(status)
             out.put("ok", status != null).put("delivered_tick", delivered).put("tick", status ?: "no-tick-yet")
                 .put("tick_desc", desc ?: JSONObject.NULL)
@@ -155,36 +188,70 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
             .put("resolved_title", if (target is Target.Self) "self" else digits)
             .put("files", JSONArray().put(safe)).put("n", 1).put("caption", "").put("set", JSONObject.NULL)
             .put("send_aria", JSONObject.NULL).put("transport", "android-app")
+        var beforeTicks: List<String> = emptyList()
         try {
             ctx.startActivity(send)
-            // With the jid extra WhatsApp goes straight to the document preview. If a contact picker
-            // shows instead, stop: wacr never picks a chat by tapping through a list.
-            val btn = waitFor(15_000) { svc.findSend(pkg) } ?: return@onUi fail(out, "no_send_button_or_picker_shown", svc)
-            relay.guard.busyReason()?.let { return@onUi fail(out.put("detail", it), "LIVE_CALL", svc) }
-            val before = svc.snapshot()?.let { TickParser.all(it) }.orEmpty()
-            if (!svc.click(btn)) return@onUi fail(out, "send_click_failed", svc)
+            val btn = waitFor(15_000) {
+                if (svc.rootPackage() != pkg) null else svc.findSend(pkg)
+            } ?: return@onUi fail(out, "no_send_button_or_picker_shown", svc)
+            try {
+                cancelled()
+                relay.guard.busyReason()?.let { return@onUi fail(out.put("detail", it), "LIVE_CALL", svc) }
+                beforeTicks = svc.snapshot()?.let { TickParser.all(it) }.orEmpty()
+                if (!svc.click(btn)) return@onUi fail(out, "send_click_failed", svc)
+            } finally {
+                recycleQuietly(btn)
+            }
             out.put("send_pressed", true)
-            val (status, _) = waitTick(svc, before, 20_000)
+            val (status, _) = waitTick(svc, beforeTicks, 20_000)
             out.put("ok", status != null)
                 .put("verify", JSONObject().put("text", JSONObject.NULL).put("imageThumb", false).put("imgs", 0)
                     .put("sticker", false).put("tick", status ?: "no-tick-yet"))
             if (status == null) out.put("error", "send_not_verified")
         } finally {
             svc.home()
+            f.delete()
         }
         out.put("elapsed_ms", SystemClock.elapsedRealtime() - t0)
+    }
+
+    /**
+     * Refuse to type into or send from a chat we did not just open. If the URI prefilled the text,
+     * WhatsApp opened the intended chat. If it did not, we only fill the box when the header is the
+     * target number or the conversation clearly changed after the intent (a named contact switch).
+     * A failed intent that leaves the previous chat in front is rejected instead of being overwritten.
+     */
+    private fun confirmChat(
+        svc: WaAccessibilityService,
+        pkg: String,
+        digits: String,
+        text: String,
+        entry: AccessibilityNodeInfo,
+        beforeHeader: String?,
+    ): Boolean {
+        if (svc.rootPackage() != pkg) return false
+        val header = svc.conversationHeader(pkg) ?: return false
+        val prefilled = entry.text?.toString()?.trim() == text.trim()
+        if (prefilled) return true
+        val headerDigits = header.filter { it.isDigit() }
+        val numberInHeader = headerDigits.length >= 8 &&
+            (headerDigits == digits || digits.endsWith(headerDigits) || headerDigits.endsWith(digits))
+        val switched = header != beforeHeader
+        if (!numberInHeader && !switched) return false
+        return svc.setText(entry, text)
     }
 
     private fun waitTick(svc: WaAccessibilityService, before: List<String>, ms: Long): Pair<String?, String?> {
         val end = SystemClock.elapsedRealtime() + ms
         var last: Pair<String, String>? = null
         while (SystemClock.elapsedRealtime() < end) {
+            cancelled()
             val root = svc.snapshot()
             if (root != null && TickParser.all(root) != before) {
                 last = TickParser.newest(root)
                 if (last != null && TickParser.isDelivered(last.first)) break
             }
-            SystemClock.sleep(700)
+            pause(700)
         }
         return last?.first to last?.second
     }
@@ -192,10 +259,24 @@ class AndroidBackend(private val ctx: Context, private val relay: Relay) : Backe
     private fun <T> waitFor(ms: Long, f: () -> T?): T? {
         val end = SystemClock.elapsedRealtime() + ms
         while (SystemClock.elapsedRealtime() < end) {
+            cancelled()
             f()?.let { return it }
-            SystemClock.sleep(400)
+            pause(400)
         }
         return null
+    }
+
+    private fun pause(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedException("cancelled")
+        }
+    }
+
+    private fun cancelled() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("cancelled")
     }
 
     private fun digitsFor(t: Target): String? = when (t) {
