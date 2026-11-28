@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+config.json
+state.json
+state/
+logs/
+*.log
+*.pid
+*.lock
+*.jsonl
+.env
+.DS_Store
+*.xml
+!tests/fixtures/*.xml
+*.png

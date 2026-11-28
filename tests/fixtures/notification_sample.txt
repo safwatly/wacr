@@ -1,0 +1,52 @@
+Current Notification Manager state:
+  Notification List:
+    NotificationRecord(0x0aaa0001: pkg=com.whatsapp user=UserHandle{0} id=1 tag=null importance=2 key=0|com.whatsapp|1|null|10359: Notification(channel=silent_notifications_4 shortcut=111 flags=GROUP_SUMMARY category=msg groupKey=group_key_messages))
+      uid=10359 userId=0
+      flags=GROUP_SUMMARY
+      key=0|com.whatsapp|1|null|10359
+      notification=
+            number=3
+            extras={
+                android.title=WhatsApp
+                android.template=String (android.app.Notification$InboxStyle)
+                android.text=3 new messages
+            }
+    NotificationRecord(0x0aaa0002: pkg=com.whatsapp user=UserHandle{0} id=1 tag=TAGAAAA=
+ importance=4 key=0|com.whatsapp|1|TAGAAAA=
+|10359: Notification(channel=individual_chat_defaults_3 shortcut=222 flags=0 category=msg))
+      uid=10359 userId=0
+      flags=0
+      key=0|com.whatsapp|1|TAGAAAA=
+|10359
+      notification=
+            number=2
+            extras={
+                android.title=String (Alice Example)
+                android.template=String (android.app.Notification$MessagingStyle)
+                android.text=see you, ok?
+                android.messages=Bundle[] (2)
+                  [0] Bundle[{extras=Bundle[{}], sender_person=android.app.Person@1, sender=Alice Example, text=hello there, time=1700000000000}]
+                  [1] Bundle[{extras=Bundle[{}], sender_person=android.app.Person@1, sender=Alice Example, text=see you, ok?, time=1700000005000}]
+                android.isGroupConversation=Boolean (false)
+            }
+    NotificationRecord(0x0aaa0003: pkg=com.whatsapp user=UserHandle{0} id=2 tag=TAGBBBB= importance=4 key=0|com.whatsapp|2|TAGBBBB=|10359: Notification(channel=group_chat_defaults_3 flags=0 category=msg))
+      uid=10359 userId=0
+      flags=0
+      key=0|com.whatsapp|2|TAGBBBB=|10359
+      notification=
+            number=1
+            extras={
+                android.title=SpannableString (Team Chat)
+                android.template=String (android.app.Notification$MessagingStyle)
+                android.messages=Bundle[] (1)
+                  [0] Bundle[{extras=Bundle[{}], sender_person=android.app.Person@2, sender=Bob, text=lunch?, time=1700000010000}]
+                android.isGroupConversation=Boolean (true)
+            }
+    NotificationRecord(0x0aaa0004: pkg=com.example.other user=UserHandle{0} id=9 tag=null importance=4 key=0|com.example.other|9|null|10001: Notification(flags=0))
+      flags=0
+      notification=
+            extras={
+                android.title=Not WhatsApp
+                android.template=String (android.app.Notification$MessagingStyle)
+            }
+  Notification attention state:

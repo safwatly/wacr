@@ -1,0 +1,145 @@
+# wacr
+
+**wacr: WhatsApp Android Control Relay. It controls the real WhatsApp app on your own Android phone over adb and relays messages both ways, so no WhatsApp Web session is needed.**
+
+Drive the **real WhatsApp Android app** on a rooted phone over `adb` (uiautomator + intents).
+No WhatsApp Web, no CDP, no linked-device session. CLI names and JSON output mirror a WhatsApp Web / CDP
+helper set called `wacdp` where the phone can do the same job, so callers can switch transport without
+changing their code.
+
+> Why: scripted WhatsApp **Web** use gets accounts restricted. The phone app is the one client WhatsApp
+> expects to be driven by a human, so wacr drives that, slowly. Automating WhatsApp may still violate its
+> terms of service. Use it only on your own account and at your own risk.
+
+## Safety rules (read first)
+
+1. **Gate every phone UI action** on `mCallState=0` (and, if you run a call hub, its `/health` `busy:false`).
+   `gate.sh` does both (exit 0 = idle). `wacr/pilot.py` runs it plus an in-process check
+   before each step and on the way out. Never act during a live call.
+2. **Send slowly.** `min_send_gap_s` (default 90 s) is enforced between sends; a second send inside the
+   window fails with `SEND_TOO_SOON`. Do not loop, do not bulk send. Accounts get restricted for
+   automated use, and repeated restrictions can end in a ban.
+3. **Existing chats only.** `wa.me` deep links will happily open a chat with any number, including one
+   you never talked to. Starting new chats from automation is the classic trigger. Use
+   `allowed_targets` in `config.json` to pin who may receive anything.
+4. **No messages to anyone without an explicit human request.** Test with read-only commands
+   (`scrape_chat_list.py`, `daemon.py --print`).
+5. wacr never touches radio, SIM or network settings.
+6. Secrets, phone numbers and logs stay out of git: `config.json`, `logs/`, `state/` are ignored.
+
+## Setup
+
+```bash
+git clone https://github.com/<owner>/wacr && cd wacr   # python3 + adb + curl required, no pip deps
+cp config.json.example config.json                # edit: adb_serial (hub_health_url, webhook optional)
+# or keep it out of the checkout: ~/.config/wacr/config.json
+adb connect <adb_serial>                          # phone must be reachable and `su` available (reads WA prefs)
+bash gate.sh && echo idle                    # exit 0 only when idle
+python3 -m unittest discover -s tests             # offline parser tests, no phone needed
+```
+
+Config keys (env overrides: `WACR_ADB`, `WACR_HUB_HEALTH`, `WACR_GATE`, `WACR_WEBHOOK_KEY`, `WACR_CONFIG`):
+
+| key | meaning |
+|---|---|
+| `adb_serial` | `host:port` or USB serial |
+| `hub_health_url` | optional call-hub `/health`; gate needs `call.busy` false. Empty = only check `mCallState` |
+| `gate_script` | default `./gate.sh` |
+| `webhook_url`, `webhook_key` | receive watcher target. Prefer the key in env `WACR_WEBHOOK_KEY` |
+| `denylist` | chat names the watcher ignores (substring, case-insensitive) |
+| `watch_interval_s` | watcher poll seconds (20) |
+| `watch_skip_when_busy` | skip watcher ticks during a live call (true) |
+| `min_send_gap_s` | minimum seconds between sends (90) |
+| `allowed_targets` | digit allowlist for sends; empty = any. `self` is always allowed |
+| `changelog` | optional file to append notes to |
+| `carrier_popup_marker` | text of a carrier popup that covers WhatsApp; its OK button is tapped. Empty = off |
+
+## Usage
+
+All wacdp-style scripts print **one JSON line on stdout**; logs go to stderr and `logs/`.
+
+```bash
+python3 send_to_contact.py --contact 20XXXXXXXXXX --text "hello"      # or --contact self
+python3 send_media_to_contact.py --contact self --file /path/doc.pdf  # one PDF per call
+python3 scrape_chat_list.py                                          # WhatsApp chat list must be on screen
+python3 scrape_chat_list.py --launch                                 # wake + open WhatsApp first (gated)
+python3 open_chat.py --contact 20XXXXXXXXXX                          # untested on device
+python3 send.py who | text <digits|self> "msg" | pdf <digits|self> file.pdf   # legacy CLI
+python3 ui.py dump                                              # read-only UI dump (tap-* act: gate first)
+```
+
+Exit codes follow wacdp: `0` delivered, `2` sent but no delivery tick yet, `1` error (JSON has `error`).
+
+## wacdp compatibility
+
+| wacdp script | here | notes |
+|---|---|---|
+| `send_to_contact.py` `--contact --text [--allow-substring --no-search]` | **yes**, same args and JSON keys | `--contact` must be digits, `+E.164` or `self`. **Chat titles are not resolved** (`title_not_supported`). Substring/search flags accepted and ignored. `aria`/`svgs` are `null`; extra keys `transport`, `elapsed_ms`. `delivered_tick` is true when the bubble shows Sent/Delivered/Read/Seen |
+| `send_media_to_contact.py` `--contact --file [--caption]` | **partial** | exactly **one `.pdf`** per call. Photos, multi-file and captions return `not_implemented`. `set`/`send_aria` are `null` |
+| `scrape_chat_list.py` | **yes**, same shape `{ok,title,chats:[{who,preview,unread,muted,time}]}` | reads the on-screen list (about 8-10 rows, not 80). Errors `no_chat_list`, `not_logged_in` |
+| `open_chat.py` | **partial**, untested | numbers/`self` only; returns Home afterwards (wacdp leaves the chat open) |
+| `daemon.py` | **yes**, same webhook payload | source is notifications, see below |
+| `reply_to_message`, `react_to_message`, `edit_outgoing`, `delete_outgoing`, `delete_chat`, `forward_message`, `archive_chat` | **stubs** | print `{"ok":false,"error":"not_implemented"}`, exit 3 |
+| `wa_cdp.py`, `ensure.sh`, `supervise.sh` | not ported | CDP-only / service wrappers |
+
+Other gaps: no group-chat sending, no title search, no voice notes, `needle`-based message targeting
+(reply/react/edit/delete/forward) not possible yet, no image sending.
+
+## Receive watcher (not installed, not pointed at a live webhook)
+
+`daemon.py` reads `dumpsys notification --noredact` (one adb call per poll, **no screen polling, no UI
+actions**). It keeps the active WhatsApp MessagingStyle notifications, skips group summaries and
+non-message alerts, and POSTs the **same payload as wacdp's daemon** with the same headers
+(`Authorization: Bearer`, `X-Automation-Key`):
+
+```json
+{"event":"unread","chats":[{"who":"Chat or group title","preview":"[Sender: ]last text","unread":2,"muted":false}]}
+{"event":"wedge","chats":[],"note":"adb/notifications: ..."}
+```
+
+De-dupe key: chat key + `who|unread|preview|last message time`; a chat whose notification disappears
+(read or dismissed) is forgotten so its next message posts again. Skips ticks while the hub reports a live call.
+
+```bash
+python3 daemon.py --print                 # show what's parsed right now, nothing else
+python3 daemon.py --seed                  # mark the current shade as seen (no POST)
+python3 daemon.py --once --dry-run        # one tick, prints would_post JSON, never POSTs
+# LIVE, only when you decide to (needs webhook_url + WACR_WEBHOOK_KEY):
+nohup env WACR_WEBHOOK_KEY=... python3 daemon.py >> logs/watcher.out 2>&1 &
+```
+
+Limits: notifications exist only while WhatsApp shows them. Muted chats usually post no notification
+(so `muted` is always `false`). Dismissing the shade or Do Not Disturb hides messages from the watcher.
+Notification text can be long-redacted on locked screens; `--noredact` needs shell/adb privileges.
+
+## Layout
+
+```
+wacr/pilot.py          driver: gate, unlock, intents, uiautomator, send text/pdf (from send.py)
+wacr/notifications.py  dumpsys notification parser
+wacr/chatlist.py       chat-list uiautomator parser
+wacr/webhook.py        webhook POST (wacdp-compatible)
+wacr/config.py         config.json + env
+*.py (root)                wacdp-named CLIs, send.py legacy CLI, ui.py, daemon.py
+gate.sh                    idle gate
+tests/                     offline parser tests (synthetic fixtures)
+docs/FIELD-NOTES.md        lessons from getting the UI flows to work
+```
+
+## Contributing
+
+Issues and pull requests are welcome.
+
+- Keep it dependency-free (python3 stdlib, adb, curl). No pip packages.
+- Run `python3 -m unittest discover -s tests` before sending a PR; add a fixture-based test for any parser change.
+  Fixtures must be synthetic: **never commit real chats, phone numbers, contact names, IPs, tokens, webhook
+  URLs or logs.** `config.json`, `logs/` and `state/` are gitignored; keep it that way.
+- Any new phone action must go through the idle gate (`require_idle`) and the send-gap rules above.
+  Read-only features (notifications, uiautomator dumps) are preferred over new tap flows.
+- UI ids and labels change between WhatsApp versions and locales. When fixing a flow, note the WhatsApp
+  version in the PR and keep the old match as a fallback where possible.
+- Do not add features that bulk-message, scrape other people's chats, or evade WhatsApp's limits.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

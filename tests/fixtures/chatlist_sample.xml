@@ -1,0 +1,17 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+ <node index="0" text="" resource-id="com.whatsapp:id/conversation_list_view_host" class="android.widget.LinearLayout" content-desc="" clickable="false" bounds="[0,106][1080,2340]">
+  <node index="0" text="" resource-id="com.whatsapp:id/contact_row_container" class="android.widget.LinearLayout" content-desc="" clickable="true" bounds="[0,416][1080,606]">
+   <node text="Alice Example" resource-id="com.whatsapp:id/conversations_row_contact_name" content-desc="" bounds="[180,454][514,508]"/>
+   <node text="10:05" resource-id="com.whatsapp:id/conversations_row_date" content-desc="10:05" bounds="[956,461][1040,501]"/>
+   <node text="see you, ok?" resource-id="com.whatsapp:id/single_msg_tv" content-desc="" bounds="[287,513][872,568]"/>
+   <node text="" resource-id="com.whatsapp:id/conversations_row_message_count" content-desc="2 unread messages" bounds="[990,1085][1040,1135]"/>
+  </node>
+  <node index="1" text="" resource-id="com.whatsapp:id/contact_row_container" class="android.widget.Button" content-desc="" clickable="true" bounds="[0,606][1080,796]">
+   <node text="Team Chat" resource-id="com.whatsapp:id/conversations_row_contact_name" content-desc="" bounds="[180,643][360,697]"/>
+   <node text="Yesterday" resource-id="com.whatsapp:id/conversations_row_date" content-desc="Yesterday" bounds="[898,650][1040,690]"/>
+   <node text="Bob: lunch?" resource-id="com.whatsapp:id/single_msg_tv" content-desc="" bounds="[290,702][1040,757]"/>
+   <node text="" resource-id="com.whatsapp:id/conversations_row_mute_indicator" content-desc="Muted chat" bounds="[990,702][1040,757]"/>
+  </node>
+ </node>
+</hierarchy>

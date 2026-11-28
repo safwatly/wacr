@@ -1,0 +1,12 @@
+{
+  "adb_serial": "192.0.2.10:5555",
+  "hub_health_url": "http://192.0.2.20:8787/health",
+  "webhook_url": "https://example.invalid/automations/webhook/PASTE_ID",
+  "webhook_key": "PASTE_FROM_SECRET_NOT_CHAT",
+  "denylist": ["Some Noisy Group"],
+  "watch_interval_s": 20,
+  "watch_skip_when_busy": true,
+  "min_send_gap_s": 90,
+  "allowed_targets": [],
+  "changelog": ""
+}
