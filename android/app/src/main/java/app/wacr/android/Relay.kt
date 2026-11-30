@@ -27,9 +27,10 @@ class Relay private constructor(private val app: Context) {
     val deduper = Deduper(2000, loadSeen())
     val queue = RetryQueue(FileQueueStore(File(app.filesDir, "webhook-queue.json")))
     val guard = AndroidCallGuard(app)
+    val screen = AndroidScreen(app)
     val limiter = RateLimiter(PrefsRateStore(app), { config.minSendGapS }, { config.dailyCap })
-    val backend = AndroidBackend(app, this)
-    val router = ApiRouter({ config.token }, backend, guard, limiter, { config.allowedTargets })
+    val backend = AndroidBackend(app, this, screen)
+    val router = ApiRouter({ config.token }, backend, guard, limiter, { config.allowedTargets }, screen)
     private val io = Executors.newSingleThreadExecutor()
 
     @Volatile var listenerConnected = false

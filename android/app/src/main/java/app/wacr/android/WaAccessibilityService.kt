@@ -13,8 +13,8 @@ import app.wacr.core.UiNode
 import app.wacr.core.WA_PKGS
 
 /**
- * Only reads the screen and taps when the local API asks for a send or a chat-list read.
- * It does nothing on its own in response to events.
+ * Only reads the screen and taps when the local API asks for a send, a chat read, or a chat-list read.
+ * It does nothing on its own in response to events. A read never types and never taps Send.
  */
 class WaAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {

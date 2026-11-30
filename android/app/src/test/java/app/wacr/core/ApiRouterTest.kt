@@ -41,11 +41,20 @@ class ApiRouterTest {
             return JSONObject().put("ok", true).put("send_pressed", true)
         }
         override fun replyWho(chatKey: String): String? = replyWho
+        val chats = HashMap<String, ChatUpdate>()
+        var readResult = JSONObject().put("ok", true).put("messages", org.json.JSONArray())
+        override fun findChat(chatKey: String): ChatUpdate? = chats[chatKey]
+        override fun readChat(target: Target, limit: Int): JSONObject {
+            calls += "read:$target:$limit"
+            return readResult
+        }
     }
+
+    private var screen = ScreenSnapshot(true, false)
 
     private val fake = Fake()
     private val limiter = RateLimiter(MemoryRateStore(), { 90 }, { 5 }, { now }, ZoneOffset.UTC)
-    private val router = ApiRouter({ token }, fake, { busy }, limiter, { allow })
+    private val router = ApiRouter({ token }, fake, { busy }, limiter, { allow }, { screen })
 
     private fun call(method: String, path: String, body: String? = null, a: String? = auth, q: Map<String, String> = emptyMap()) =
         router.handle(method, path, q, a, body)
@@ -161,6 +170,97 @@ class ApiRouterTest {
         first.start()
         assertTrue(entered.await(2, TimeUnit.SECONDS))
         val r2 = r.handle("POST", "/send_to_contact", emptyMap(), auth, body)
+        assertEquals(429, r2.status)
+        assertEquals("SEND_IN_PROGRESS", r2.body.getString("error"))
+        release.countDown()
+        first.join(5_000)
+        assertFalse(first.isAlive)
+    }
+
+    @Test fun healthReportsScreen() {
+        screen = ScreenSnapshot(interactive = false, keyguardLocked = true)
+        val h = call("GET", "/health")
+        assertEquals(200, h.status)
+        assertFalse(h.body.getBoolean("screen_interactive"))
+        assertTrue(h.body.getBoolean("keyguard_locked"))
+    }
+
+    @Test fun asleepOrLockedScreenRefusesUiActionsWithoutCallingBackend() {
+        screen = ScreenSnapshot(interactive = false, keyguardLocked = true)
+        val send = call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""")
+        assertEquals(409, send.status)
+        assertEquals("screen_off", send.body.getString("error"))
+        assertEquals(409, call("GET", "/read_chat", q = mapOf("contact" to "15550001111")).status)
+        assertEquals(409, call("GET", "/scrape_chat_list", q = mapOf("launch" to "1")).status)
+        assertTrue(fake.calls.isEmpty())
+        assertEquals(200, call("GET", "/scrape_chat_list").status)
+        assertEquals(listOf("list:false"), fake.calls)
+        screen = ScreenSnapshot(interactive = true, keyguardLocked = true)
+        val locked = call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""")
+        assertEquals(409, locked.status)
+        assertEquals("screen_locked", locked.body.getString("error"))
+        assertEquals(listOf("list:false"), fake.calls)
+    }
+
+    @Test fun readChatDoesNotConsumeTheSendBudget() {
+        val q = mapOf("contact" to "+1 555 000 1111", "limit" to "10")
+        assertEquals(200, call("GET", "/read_chat", q = q).status)
+        assertEquals("read:Number(digits=15550001111):10", fake.calls.last())
+        assertEquals(200, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""").status)
+        assertEquals(200, call("GET", "/read_chat", q = mapOf("contact" to "15550001111")).status)
+        assertEquals(429, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"y"}""").status)
+        assertEquals(3, fake.calls.size)
+    }
+
+    @Test fun readChatRespectsCallGuard() {
+        busy = "audio_mode=3"
+        val r = call("GET", "/read_chat", q = mapOf("contact" to "15550001111"))
+        assertEquals(409, r.status)
+        assertEquals("LIVE_CALL", r.body.getString("error"))
+        assertTrue(fake.calls.isEmpty())
+    }
+
+    @Test fun readChatByContactOrChatKey() {
+        assertEquals("missing_contact", call("GET", "/read_chat").body.getString("error"))
+        assertEquals("bad_limit", call("GET", "/read_chat", q = mapOf("contact" to "15550001111", "limit" to "0")).body.getString("error"))
+        assertEquals("bad_limit", call("GET", "/read_chat", q = mapOf("contact" to "15550001111", "limit" to "nope")).body.getString("error"))
+        assertEquals(405, call("POST", "/read_chat", """{"contact":"15550001111"}""").status)
+        assertEquals(404, call("GET", "/read_chat", q = mapOf("chat_key" to "missing")).status)
+        fake.chats["g"] = ChatUpdate("com.whatsapp", "g", "Family", true, 1, "hi", 1L, emptyList(), jid = "120363@g.us")
+        assertEquals("number_unknown", call("GET", "/read_chat", q = mapOf("chat_key" to "g")).body.getString("error"))
+        fake.chats["k"] = ChatUpdate(
+            "com.whatsapp", "k", "Alice", false, 1, "hi", 1L, emptyList(),
+            number = "15550001111", jid = "15550001111@s.whatsapp.net",
+        )
+        assertEquals(200, call("GET", "/read_chat", q = mapOf("chat_key" to "k")).status)
+        assertEquals("read:Number(digits=15550001111):30", fake.calls.last())
+        assertTrue(fake.calls.none { it.startsWith("text") || it.startsWith("reply") })
+    }
+
+    @Test fun backgroundStartBlockedIs409AndDoesNotCount() {
+        fake.readResult = JSONObject().put("ok", false).put("error", "background_start_blocked")
+            .put("detail", ScreenGate.BACKGROUND_HINT)
+        val r = call("GET", "/read_chat", q = mapOf("contact" to "15550001111"))
+        assertEquals(409, r.status)
+        assertTrue(r.body.getString("detail").contains("Display pop-up windows while running in the background"))
+        assertEquals(200, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""").status)
+    }
+
+    @Test fun readHoldsTheSameLockAsSend() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blocking = object : Backend by fake {
+            override fun readChat(target: Target, limit: Int): JSONObject {
+                entered.countDown()
+                release.await()
+                return JSONObject().put("ok", true)
+            }
+        }
+        val r = ApiRouter({ token }, blocking, { busy }, limiter, { allow }, { screen })
+        val first = Thread { r.handle("GET", "/read_chat", mapOf("contact" to "15550001111"), auth, null) }
+        first.start()
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        val r2 = r.handle("POST", "/send_to_contact", emptyMap(), auth, """{"contact":"15550001111","text":"x"}""")
         assertEquals(429, r2.status)
         assertEquals("SEND_IN_PROGRESS", r2.body.getString("error"))
         release.countDown()
