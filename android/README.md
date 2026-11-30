@@ -72,8 +72,13 @@ CLI output (`transport: "android-app"`).
 | `POST /forward_message` | `{"from_contact":…,"needle":"…","to_contact":…}` | Forward to an allowlisted contact (`self` always OK) |
 | `POST /archive_chat` | `{"contact":…,"unarchive":false}` | Archive or unarchive an existing chat |
 
-`GET /read_chat` opens `whatsapp://send?phone=<digits>` with no `text` parameter, checks the header the same
-way a send does, scrolls up until it has `limit` messages (or the top), and goes home. Each message is
+`GET /read_chat` opens `whatsapp://send?phone=<digits>` with no `text` parameter, then scrolls up until
+it has `limit` messages (or the top), and goes home. The response includes `title` (the header text) and
+`verified_by`: `digits` when the header shows the number, `header_changed` when it replaced a different
+conversation, or `fresh_open` when WhatsApp was not already in a chat. A saved contact's name is accepted
+in that last case, because a read has no prefilled text to prove the intent. If that same named chat was
+already on screen and the header has no digits, the result is `chat_not_verified` and still includes
+`title`. Each message is
 `{from_me, sender, text, time, kind, duration}`. `kind` is `text`, `voice`, `image`, `video`, `document`,
 `sticker`, `deleted`, or `other`. `sender` is set for a group when WhatsApp shows the name, otherwise null.
 `duration` is set for a voice note (for example `"0:12"`), otherwise null. A folded message is expanded by

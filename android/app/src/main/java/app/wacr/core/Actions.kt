@@ -155,6 +155,19 @@ object EmojiBar {
     }
 }
 
+/** How [ChatMatch.readOpened] accepted a conversation. Sends do not use this. */
+sealed class ReadOpen {
+    data class Ok(val verifiedBy: String) : ReadOpen()
+    object Waiting : ReadOpen()
+    object NotVerified : ReadOpen()
+
+    companion object {
+        const val DIGITS = "digits"
+        const val HEADER_CHANGED = "header_changed"
+        const val FRESH_OPEN = "fresh_open"
+    }
+}
+
 /** Matching a chat-list or picker row to a target. */
 object ChatMatch {
     fun rowMatches(name: String, desc: String, target: Target): Boolean = when (target) {
@@ -175,12 +188,31 @@ object ChatMatch {
     /**
      * After a whatsapp://send intent: true = this is the intended chat, false = a different chat,
      * null = still waiting. A header change with no digits is accepted: saved contacts show a name.
+     * A named header with no previous header stays unproven. Sends rely on that, because they can
+     * also check the prefilled text. Reads use [readOpened] instead.
      */
     fun openedIntended(header: String?, status: String?, target: Target, selfDigits: String, beforeHeader: String?): Boolean? {
         val h = header?.trim()?.ifEmpty { null } ?: return null
         if (headerMatches(h, status, target, selfDigits)) return true
         if (beforeHeader != null && h != beforeHeader) return true
         return null
+    }
+
+    /**
+     * Read-only open check. The caller has already seen this intent bring WhatsApp to the foreground
+     * and a conversation (`entry` / `list`) on screen. A saved contact's header is a name, and a read
+     * has no prefilled text, so a non-empty header is accepted when nothing was open before
+     * ([ReadOpen.FRESH_OPEN]) or when it replaced a different header ([ReadOpen.HEADER_CHANGED]).
+     * The same named chat that was already open, with no digit match, is [ReadOpen.NotVerified].
+     * [ReadOpen.Waiting] means the header is not on screen yet.
+     */
+    fun readOpened(header: String?, status: String?, target: Target, selfDigits: String, beforeHeader: String?): ReadOpen {
+        val h = header?.trim()?.ifEmpty { null } ?: return ReadOpen.Waiting
+        if (headerMatches(h, status, target, selfDigits)) return ReadOpen.Ok(ReadOpen.DIGITS)
+        val before = beforeHeader?.trim()?.ifEmpty { null }
+        if (before == null) return ReadOpen.Ok(ReadOpen.FRESH_OPEN)
+        if (h != before) return ReadOpen.Ok(ReadOpen.HEADER_CHANGED)
+        return ReadOpen.NotVerified
     }
 
     /**
