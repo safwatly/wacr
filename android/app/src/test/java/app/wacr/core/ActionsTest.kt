@@ -154,4 +154,30 @@ class ActionsTest {
         assertNull(ChatMatch.openedIntended("Hossam", "online", Target.Number("201277903148"), "", "Hossam"))
         assertEquals(true, ChatMatch.openedIntended("@safwatly (You)", "Message yourself", Target.Self, "", null))
     }
+
+    @Test fun readOpenedAcceptsNamedHeaderWhenNothingWasOpen() {
+        val target = Target.Number("15145625151")
+        val fresh = ChatMatch.readOpened("Hossam", "online", target, "", null)
+        assertEquals(ReadOpen.FRESH_OPEN, (fresh as ReadOpen.Ok).verifiedBy)
+        // Sends still refuse this: there is no prefilled text and no previous header to compare.
+        assertNull(ChatMatch.openedIntended("Hossam", "online", target, "", null))
+    }
+
+    @Test fun readOpenedPrefersDigitsThenHeaderChange() {
+        val target = Target.Number("15145625151")
+        val digits = ChatMatch.readOpened("+1 514-562-5151", null, target, "", null)
+        assertEquals(ReadOpen.DIGITS, (digits as ReadOpen.Ok).verifiedBy)
+        val changed = ChatMatch.readOpened("Hossam", "online", target, "", "Alice")
+        assertEquals(ReadOpen.HEADER_CHANGED, (changed as ReadOpen.Ok).verifiedBy)
+        val digitsWin = ChatMatch.readOpened("+15145625151", null, target, "", "Alice")
+        assertEquals(ReadOpen.DIGITS, (digitsWin as ReadOpen.Ok).verifiedBy)
+    }
+
+    @Test fun readOpenedRejectsTheSameNamedChat() {
+        val target = Target.Number("15145625151")
+        assertTrue(ChatMatch.readOpened("Hossam", "online", target, "", "Hossam") is ReadOpen.NotVerified)
+        assertTrue(ChatMatch.readOpened("Hossam", "online", target, "", "  Hossam  ") is ReadOpen.NotVerified)
+        assertTrue(ChatMatch.readOpened(null, null, target, "", null) is ReadOpen.Waiting)
+        assertTrue(ChatMatch.readOpened("  ", null, target, "", null) is ReadOpen.Waiting)
+    }
 }

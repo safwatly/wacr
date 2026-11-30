@@ -19,6 +19,7 @@ import app.wacr.core.ChatUpdate
 import app.wacr.core.ConversationParser
 import app.wacr.core.Payload
 import app.wacr.core.ReadMore
+import app.wacr.core.ReadOpen
 import app.wacr.core.ScreenGate
 import app.wacr.core.ScreenProbe
 import app.wacr.core.Target
@@ -276,9 +277,10 @@ class AndroidBackend(
     }
 
     /**
-     * Open the chat with a bare whatsapp://send?phone= URI (no text), check the header the same way
-     * a send does, scroll up for older bubbles, expand "Read more", then leave. Never calls setText
-     * and never clicks Send.
+     * Open the chat with a bare whatsapp://send?phone= URI (no text). A saved contact's header is a
+     * name, so a read accepts it when this intent is what brought the conversation up. A chat that
+     * was already on screen still has to match by digits. Scroll up, expand "Read more", then leave.
+     * Never calls setText and never clicks Send.
      */
     private fun readChatOnUi(target: Target, limit: Int): JSONObject {
         val svc = WaAccessibilityService.instance ?: return notEnabled()
@@ -289,6 +291,8 @@ class AndroidBackend(
         val before = svc.conversationHeader(pkg)
         var sawWa = false
         var sawHeader = false
+        var lastHeader: String? = null
+        var verifiedBy: String? = null
         try {
             ctx.startActivity(
                 Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$digits")).setPackage(pkg)
@@ -300,22 +304,26 @@ class AndroidBackend(
                 val inChat = root.walk().any { it.shortId == "entry" || it.shortId == "list" }
                 if (!inChat) return@waitFor null
                 val header = svc.conversationHeader(pkg) ?: return@waitFor null
+                lastHeader = header
+                sawHeader = true
                 val status = root.walk().firstOrNull { it.shortId == "conversation_contact_status" }?.text
-                if (ChatMatch.openedIntended(header, status, target, relay.config.selfNumber, before) == true) {
-                    header
-                } else {
-                    sawHeader = true
-                    null
+                when (val v = ChatMatch.readOpened(header, status, target, relay.config.selfNumber, before)) {
+                    is ReadOpen.Ok -> {
+                        verifiedBy = v.verifiedBy
+                        header
+                    }
+                    else -> null
                 }
             }
             if (title == null) {
+                lastHeader?.let { out.put("title", it) }
                 return when {
                     !sawWa -> blockedStart(out)
                     sawHeader -> fail(out, "chat_not_verified", svc)
                     else -> fail(out, "chat_not_opened", svc)
                 }
             }
-            out.put("title", title)
+            out.put("title", title).put("verified_by", verifiedBy)
             val lines = try {
                 collectLines(svc, pkg, limit)
             } catch (e: LiveCall) {
