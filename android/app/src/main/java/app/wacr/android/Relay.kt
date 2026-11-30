@@ -30,7 +30,10 @@ class Relay private constructor(private val app: Context) {
     val screen = AndroidScreen(app)
     val limiter = RateLimiter(PrefsRateStore(app), { config.minSendGapS }, { config.dailyCap })
     val backend = AndroidBackend(app, this, screen)
-    val router = ApiRouter({ config.token }, backend, guard, limiter, { config.allowedTargets }, screen)
+    val router = ApiRouter(
+        { config.token }, backend, guard, limiter, { config.allowedTargets }, screen,
+        unlock = AndroidUnlockWaiter(app, screen),
+    )
     private val io = Executors.newSingleThreadExecutor()
 
     @Volatile var listenerConnected = false

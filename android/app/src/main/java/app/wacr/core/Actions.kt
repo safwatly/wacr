@@ -30,6 +30,8 @@ object ActionLabels {
     val ARCHIVE = setOf("archive chat", "archive", "أرشفة المحادثة", "ارشفة المحادثة", "أرشفة")
     val UNARCHIVE = setOf("unarchive chat", "unarchive", "إلغاء أرشفة المحادثة", "الغاء ارشفة المحادثة", "إلغاء الأرشفة", "إلغاء أرشفة")
     val SEND = setOf("send", "إرسال", "ارسال")
+    val SHARE = setOf("share", "مشاركة", "شارك")
+    val MORE = setOf("more", "more options", "المزيد", "مزيد")
     val SEARCH = setOf("search", "بحث")
     val ARCHIVED_ROW = setOf("archived", "المؤرشفة", "المحادثات المؤرشفة", "الأرشيف")
     val SELF_STATUS = setOf("message yourself", "رسالة لنفسك", "رسائل لنفسك")
@@ -41,6 +43,13 @@ object ActionLabels {
             .trim().lowercase()
 
     fun matches(s: String?, labels: Set<String>): Boolean = norm(s) in labels.map { norm(it) }
+
+    /** Exact Share label. Forward, Send, and "share to status" are not Share. */
+    fun isShare(s: String?): Boolean {
+        val n = norm(s).trimEnd('.', '…', ' ')
+        if (n.isEmpty() || matches(n, FORWARD) || matches(n, SEND)) return false
+        return SHARE.any { norm(it) == n }
+    }
 
     fun isSelfMarker(s: String?): Boolean {
         val n = norm(s)
