@@ -19,6 +19,13 @@ interface Backend {
     fun reply(chatKey: String, text: String): JSONObject
     /** Display name or number for a live reply target, or null if that chat_key is gone. */
     fun replyWho(chatKey: String): String?
+    /** The notification chat for [chatKey], or null when that key is not in the recent list. */
+    fun findChat(chatKey: String): ChatUpdate?
+    /**
+     * Open [target] read-only and return up to [limit] messages, oldest first.
+     * Must not type and must not tap Send. Does not set send_pressed.
+     */
+    fun readChat(target: Target, limit: Int): JSONObject
 }
 
 /** Returns null when no call is active, else a short reason (e.g. "call_state=2", "audio_mode=3"). */
@@ -38,6 +45,7 @@ class ApiRouter(
     private val guard: CallGuard,
     private val limiter: RateLimiter,
     private val allowlist: () -> Collection<String>,
+    private val screen: ScreenProbe = ScreenProbe { ScreenSnapshot(true, false) },
     private val maxPdfBytes: Int = 16 * 1024 * 1024,
     private val actions: ActionBackend? = backend as? ActionBackend,
 ) {
@@ -48,9 +56,10 @@ class ApiRouter(
         if (!authorized(authHeader)) return err(401, "unauthorized")
         return try {
             when {
-                p == "/health" && method == "GET" -> ApiResponse(200, backend.health())
+                p == "/health" && method == "GET" -> ApiResponse(200, withScreen(backend.health()))
                 p == "/notifications" && method == "GET" -> ApiResponse(200, backend.notifications())
                 p == "/scrape_chat_list" && method == "GET" -> chatList(query)
+                p == "/read_chat" && method == "GET" -> readChat(query)
                 p == "/send_to_contact" && method == "POST" -> sendText(json(body))
                 p == "/send_media_to_contact" && method == "POST" -> sendPdf(json(body))
                 p == "/reply" && method == "POST" -> reply(json(body))
@@ -81,14 +90,56 @@ class ApiRouter(
 
     private fun chatList(q: Map<String, String>): ApiResponse {
         val launch = q["launch"]?.lowercase() in setOf("1", "true", "yes")
-        if (launch) guard.busyReason()?.let { return busy(it) }
+        if (launch) {
+            guard.busyReason()?.let { return busy(it) }
+            screenBlock()?.let { return it }
+        }
         val r = backend.listChats(launch)
-        return ApiResponse(if (r.has("error")) 502 else 200, r)
+        return ApiResponse(httpStatus(r), r)
+    }
+
+    private fun readChat(q: Map<String, String>): ApiResponse {
+        val limit = when (val raw = q["limit"]) {
+            null, "" -> 30
+            else -> {
+                val n = raw.toIntOrNull() ?: throw BadRequest("bad_limit")
+                if (n !in 1..100) throw BadRequest("bad_limit")
+                n
+            }
+        }
+        val contact = q["contact"]?.trim().orEmpty()
+        val key = q["chat_key"]?.trim().orEmpty()
+        val target = when {
+            contact.isNotEmpty() -> Targets.parse(contact)
+            key.isNotEmpty() -> {
+                val chat = backend.findChat(key) ?: return err(404, "unknown_chat_key")
+                val digits = chat.number?.takeIf { it.isNotBlank() } ?: return err(400, "number_unknown")
+                Target.Number(digits)
+            }
+            else -> throw BadRequest("missing_contact")
+        }
+        return withSendLock {
+            guard.busyReason()?.let { return@withSendLock busy(it) }
+            screenBlock()?.let { return@withSendLock it }
+            finish(backend.readChat(target, limit))
+        }
+    }
+
+    private fun withScreen(h: JSONObject): JSONObject {
+        val s = screen.read()
+        return h.put("screen_interactive", s.interactive).put("keyguard_locked", s.keyguardLocked)
+    }
+
+    /** Asleep or locked: 409 and the backend is not called, so nothing is launched. */
+    private fun screenBlock(): ApiResponse? {
+        val reason = ScreenGate.blockReason(screen.read()) ?: return null
+        return ApiResponse(409, JSONObject().put("ok", false).put("error", reason))
     }
 
     private fun preflight(target: Target): ApiResponse? {
         if (!Targets.allowed(target, allowlist())) return err(403, "target_not_allowed")
         guard.busyReason()?.let { return busy(it) }
+        screenBlock()?.let { return it }
         return when (val d = limiter.check()) {
             is RateDecision.Denied -> ApiResponse(
                 429,
@@ -239,7 +290,13 @@ class ApiRouter(
 
     private fun finish(r: JSONObject): ApiResponse {
         if (r.optBoolean("send_pressed") || r.optBoolean("action_pressed")) limiter.record()
-        return ApiResponse(if (r.optBoolean("ok")) 200 else 502, r)
+        return ApiResponse(httpStatus(r), r)
+    }
+
+    private fun httpStatus(r: JSONObject): Int = when {
+        r.optBoolean("ok") -> 200
+        r.optString("error") in PRECONDITION -> 409
+        else -> 502
     }
 
     private fun json(body: String?): JSONObject = try {
@@ -259,7 +316,8 @@ class ApiRouter(
     private class BadRequest(msg: String) : Exception(msg)
 
     companion object {
-        val ROUTES = setOf("/health", "/notifications", "/scrape_chat_list", "/send_to_contact", "/send_media_to_contact", "/reply",
+        val PRECONDITION = setOf("screen_locked", "screen_off", "background_start_blocked")
+        val ROUTES = setOf("/health", "/notifications", "/scrape_chat_list", "/read_chat", "/send_to_contact", "/send_media_to_contact", "/reply",
             "/reply_to_message", "/react_to_message", "/edit_outgoing", "/delete_outgoing", "/forward_message", "/archive_chat")
     }
 }
