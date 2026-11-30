@@ -16,7 +16,8 @@ class NotificationParserTest {
         style: Boolean = true,
         msgs: List<RawMessage> = listOf(RawMessage("Alice", "hi there", 1000)),
         text: String? = "hi there",
-    ) = RawNotification(pkg, "0|$pkg|1|k|10", 999, title, text, conv, group, summary, style, msgs, true)
+        hints: IdentityHints = IdentityHints(),
+    ) = RawNotification(pkg, "0|$pkg|1|k|10", 999, title, text, conv, group, summary, style, msgs, true, hints)
 
     @Test fun directMessage() {
         val u = NotificationParser.parse(raw())!!
@@ -52,6 +53,58 @@ class NotificationParserTest {
 
     @Test fun blankMessagesDropped() {
         assertNull(NotificationParser.parse(raw(msgs = listOf(RawMessage("Alice", "  ", 1)), text = "")))
+    }
+
+    @Test fun directChatNumberAndJid() {
+        val u = NotificationParser.parse(
+            raw(
+                hints = IdentityHints(
+                    personUris = listOf("tel:+1 555-000-1111"),
+                    shortcutId = "15550001111@s.whatsapp.net",
+                ),
+            ),
+        )!!
+        assertEquals("Alice", u.who)
+        assertEquals("15550001111", u.number)
+        assertEquals("15550001111@s.whatsapp.net", u.jid)
+    }
+
+    @Test fun unknownIdentityStaysNull() {
+        val u = NotificationParser.parse(raw())!!
+        assertNull(u.number)
+        assertNull(u.jid)
+    }
+
+    @Test fun groupJidIgnoresParticipantPhone() {
+        val u = NotificationParser.parse(
+            raw(
+                title = "Family", conv = "Family", group = true,
+                hints = IdentityHints(
+                    personUris = listOf("tel:+15550002222"),
+                    personKeys = listOf("15550002222@s.whatsapp.net"),
+                    shortcutId = "shortcut:120363123456789012@g.us",
+                ),
+            ),
+        )!!
+        assertEquals("Family", u.who)
+        assertNull(u.number)
+        assertEquals("120363123456789012@g.us", u.jid)
+    }
+
+    @Test fun telFillsNumberWhenOnlyALidIsKnown() {
+        val u = NotificationParser.parse(
+            raw(hints = IdentityHints(personUris = listOf("tel:+201277903148"), personKeys = listOf("123456789012345@lid"))),
+        )!!
+        assertEquals("201277903148", u.number)
+        assertEquals("123456789012345@lid", u.jid)
+    }
+
+    @Test fun extraStringCanCarryTheConversationJid() {
+        val u = NotificationParser.parse(
+            raw(hints = IdentityHints(extras = listOf("hello", "jid=15550003333@s.whatsapp.net"))),
+        )!!
+        assertEquals("15550003333", u.number)
+        assertEquals("15550003333@s.whatsapp.net", u.jid)
     }
 
     @Test fun zeroTimeFallsBackToPostTime() {

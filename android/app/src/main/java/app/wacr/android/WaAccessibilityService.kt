@@ -13,8 +13,9 @@ import app.wacr.core.UiNode
 import app.wacr.core.WA_PKGS
 
 /**
- * Only reads the screen and taps when the local API asks for a send or a chat-list read.
- * It does nothing on its own in response to events.
+ * Only reads the screen and taps when the local API asks for a send, a chat read, a voice note, or a chat-list read.
+ * It does nothing on its own in response to events. A read never types and never taps Send.
+ * [tapAt] is the one gesture that can land outside WhatsApp, and only on the wacr share target.
  */
 class WaAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
@@ -145,15 +146,16 @@ class WaAccessibilityService : AccessibilityService() {
 
     fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
 
-    /**
-     * True when WhatsApp (or Business) is the active window. dispatchGesture is not limited by
-     * packageNames, so every position tap must check this first or it can hit another app or a popup.
-     */
+    /** True when WhatsApp (or Business) is the active window. */
     fun whatsappInFront(): Boolean = rootPackage() in WA_PKGS
 
     /** Dispatch a one-finger gesture and wait for it to finish. Needs canPerformGestures. */
     private fun gesture(x: Int, y: Int, durationMs: Long): Boolean {
         if (!whatsappInFront()) return false
+        return gestureRaw(x, y, durationMs)
+    }
+
+    private fun gestureRaw(x: Int, y: Int, durationMs: Long): Boolean {
         if (x < 0 || y < 0) return false
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
@@ -171,6 +173,12 @@ class WaAccessibilityService : AccessibilityService() {
     fun tap(x: Int, y: Int) = gesture(x, y, 60)
     fun tapCenter(xy: Pair<Int, Int>) = tap(xy.first, xy.second)
     fun longPress(x: Int, y: Int) = gesture(x, y, 900)
+
+    /**
+     * Tap outside WhatsApp. The voice-note flow uses this only after it has found a node labeled wacr
+     * in the share sheet. Every other tap goes through [tap], which stays inside WhatsApp.
+     */
+    fun tapAt(x: Int, y: Int) = gestureRaw(x, y, 60)
     fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
 
     /** First visible node matching [pred]; the caller recycles it. Does not recycle the returned node. */

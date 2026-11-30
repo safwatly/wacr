@@ -31,6 +31,7 @@ object NotificationParser {
         val text = last?.text ?: n.text.orEmpty()
         if (text.isBlank()) return null
         val preview = if (n.isGroup && !last?.sender.isNullOrBlank()) "${last!!.sender}: $text" else text
+        val (number, jid) = SenderIdentity.resolve(n.isGroup, n.hints)
         return ChatUpdate(
             pkg = n.pkg,
             chatKey = n.key,
@@ -41,6 +42,8 @@ object NotificationParser {
             lastTime = last?.time ?: n.postTime,
             messages = msgs,
             canReply = n.hasReplyAction,
+            number = number,
+            jid = jid,
         )
     }
 }
