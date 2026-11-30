@@ -11,6 +11,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.FileProvider
 import app.wacr.android.WaAccessibilityService.Companion.recycleQuietly
 import app.wacr.core.ActionBackend
+import app.wacr.core.ActionLabels
 import app.wacr.core.Backend
 import app.wacr.core.ChatLine
 import app.wacr.core.ChatListParser
@@ -24,10 +25,14 @@ import app.wacr.core.ScreenGate
 import app.wacr.core.ScreenProbe
 import app.wacr.core.Target
 import app.wacr.core.TickParser
+import app.wacr.core.UiNode
+import app.wacr.core.VoiceBubble
+import app.wacr.core.VoiceNotePicker
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
+import java.util.Base64
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -41,6 +46,7 @@ class AndroidBackend(
 ) : Backend, ActionBackend {
     private val ui = Executors.newSingleThreadExecutor()
     private val driver = ActionDriver(ctx, relay, ::pause, ::cancelled)
+    private val voiceFiles = WhatsAppVoiceStore()
 
     override fun replyToMessage(target: Target, needle: String, text: String, time: String?) =
         screenProblem() ?: onUi(150) { driver.replyToMessage(target, needle, text, time) }
@@ -334,6 +340,206 @@ class AndroidBackend(
             return out.put("ok", true).put("messages", arr)
         } finally {
             if (out.optString("error") != "background_start_blocked") svc.home()
+        }
+    }
+
+    override fun voiceNote(target: Target, index: Int, time: String?): JSONObject {
+        screenProblem()?.let { return it }
+        return onUi(90) { voiceNoteOnUi(target, index, time) }
+    }
+
+    /**
+     * Same open and [ChatMatch.readOpened] check as [readChat]. Long-presses the voice bubble and
+     * taps Share, never Forward and never Send. wacr's own share activity copies the audio.
+     * If Share is not there, a readable voice-note folder is tried once; otherwise that fallback is skipped.
+     */
+    private fun voiceNoteOnUi(target: Target, index: Int, time: String?): JSONObject {
+        val svc = WaAccessibilityService.instance ?: return notEnabled()
+        val digits = digitsFor(target) ?: return selfMissing()
+        val pkg = relay.config.waPackage
+        val contact = if (target is Target.Self) "self" else digits
+        val out = JSONObject().put("contact", contact).put("transport", "android-app")
+        val before = svc.conversationHeader(pkg)
+        var sawWa = false
+        var sawHeader = false
+        var lastHeader: String? = null
+        var verifiedBy: String? = null
+        var armed = false
+        try {
+            ctx.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$digits")).setPackage(pkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            )
+            val title = waitFor(12_000) {
+                if (svc.rootPackage() == pkg) sawWa = true else return@waitFor null
+                val root = svc.snapshot() ?: return@waitFor null
+                val inChat = root.walk().any { it.shortId == "entry" || it.shortId == "list" }
+                if (!inChat) return@waitFor null
+                val header = svc.conversationHeader(pkg) ?: return@waitFor null
+                lastHeader = header
+                sawHeader = true
+                val status = root.walk().firstOrNull { it.shortId == "conversation_contact_status" }?.text
+                when (val v = ChatMatch.readOpened(header, status, target, relay.config.selfNumber, before)) {
+                    is ReadOpen.Ok -> {
+                        verifiedBy = v.verifiedBy
+                        header
+                    }
+                    else -> null
+                }
+            }
+            if (title == null) {
+                lastHeader?.let { out.put("title", it) }
+                return when {
+                    !sawWa -> blockedStart(out)
+                    sawHeader -> out.put("ok", false).put("error", "chat_not_verified")
+                    else -> out.put("ok", false).put("error", "chat_not_opened")
+                }
+            }
+            out.put("title", title).put("verified_by", verifiedBy)
+            relay.guard.busyReason()?.let {
+                return out.put("ok", false).put("error", "LIVE_CALL").put("detail", it)
+            }
+            val root = svc.snapshot()
+            val bubbles = if (root != null && svc.rootPackage() == pkg) ConversationParser.voiceBubbles(root) else emptyList()
+            val bubble = VoiceNotePicker.pick(bubbles, index, time)
+            if (bubble == null) {
+                val which = if (time.isNullOrBlank()) "index $index" else "index $index at $time"
+                return out.put("ok", false).put("error", "no_voice_note").put("detail", "no voice note on screen at $which")
+            }
+            out.put("time", bubble.time)
+            out.put("duration", bubble.duration ?: JSONObject.NULL)
+            if (bubble.pressX <= 0 || bubble.pressY <= 0 || !svc.longPress(bubble.pressX, bubble.pressY)) {
+                return fromFolderOr(out, pkg, bubble, "share_unavailable")
+            }
+            val selected = waitFor(4_000) {
+                if (svc.snapshot()?.walk()?.any { it.shortId == "action_mode_bar" } == true) true else null
+            }
+            if (selected != true) {
+                svc.back()
+                pause(300)
+                return fromFolderOr(out, pkg, bubble, "share_unavailable")
+            }
+            val count = svc.snapshot()?.walk()?.firstOrNull { it.shortId == "action_bar_title" }?.text?.trim().orEmpty()
+            if (count.isNotEmpty() && !count.matches(Regex("""1(\s+\S+)?"""))) {
+                return fromFolderOr(out, pkg, bubble, "share_unavailable")
+            }
+            VoiceInbox.arm()
+            armed = true
+            if (!tapShare(svc, pkg)) return fromFolderOr(out, pkg, bubble, "share_unavailable")
+            var tappedUs = false
+            waitFor(10_000) {
+                if (VoiceInbox.peek() != null) return@waitFor true
+                val xy = findWacr(svc, pkg) ?: return@waitFor null
+                if (!tappedUs) tappedUs = tapPoint(svc, xy)
+                if (VoiceInbox.peek() != null) true else null
+            }
+            val got = if (VoiceInbox.peek() != null || tappedUs) VoiceInbox.await(8_000) else null
+            if (got != null) return audioOut(out, got.first, got.second, "share")
+            return fromFolderOr(out, pkg, bubble, if (tappedUs) "timeout" else "share_unavailable")
+        } finally {
+            if (armed) VoiceInbox.cancel()
+            if (out.optString("error") != "background_start_blocked") {
+                clearSelection(svc)
+                svc.home()
+            }
+        }
+    }
+
+    /** Share, or the overflow then Share. Never a Forward row. */
+    private fun tapShare(svc: WaAccessibilityService, pkg: String): Boolean {
+        val xy = waitFor(3_000) { sharePoint(svc, pkg) }
+        if (xy != null) return svc.tap(xy.first, xy.second)
+        val more = morePoint(svc, pkg) ?: return false
+        if (!svc.tap(more.first, more.second)) return false
+        pause(400)
+        val again = waitFor(2_000) { sharePoint(svc, pkg) } ?: return false
+        return svc.tap(again.first, again.second)
+    }
+
+    private fun sharePoint(svc: WaAccessibilityService, pkg: String): Pair<Int, Int>? {
+        if (svc.rootPackage() != pkg) return null
+        val root = svc.snapshot() ?: return null
+        val bar = root.walk().firstOrNull { it.shortId == "action_mode_bar" }
+        val inBar = bar?.walk()?.firstOrNull { shareNode(it) }
+        val hit = inBar ?: root.walk().firstOrNull { shareNode(it) } ?: return null
+        return center(hit)
+    }
+
+    private fun shareNode(n: UiNode): Boolean =
+        (ActionLabels.isShare(n.text) || ActionLabels.isShare(n.desc)) && n.right > n.left && n.bottom > n.top
+
+    private fun morePoint(svc: WaAccessibilityService, pkg: String): Pair<Int, Int>? {
+        if (svc.rootPackage() != pkg) return null
+        val root = svc.snapshot() ?: return null
+        val hit = root.walk().firstOrNull { n ->
+            val more = n.shortId == "menuitem_overflow" ||
+                ActionLabels.matches(n.desc, ActionLabels.MORE) ||
+                ActionLabels.matches(n.text, ActionLabels.MORE)
+            more && n.right > n.left && n.bottom > n.top
+        } ?: return null
+        return center(hit)
+    }
+
+    /** The wacr row in the share sheet. A chat bubble whose text is "wacr" is not a target. */
+    private fun findWacr(svc: WaAccessibilityService, pkg: String): Pair<Int, Int>? {
+        val root = svc.snapshot() ?: return null
+        val inWa = svc.rootPackage() == pkg
+        val hit = root.walk().firstOrNull { n ->
+            if (n.shortId == "message_text" || n.shortId == "entry" || n.shortId == "conversation_contact_name") {
+                return@firstOrNull false
+            }
+            val named = ActionLabels.norm(n.text) == "wacr" || ActionLabels.norm(n.desc) == "wacr"
+            if (!named || n.right <= n.left || n.bottom <= n.top) return@firstOrNull false
+            if (!inWa) return@firstOrNull true
+            n.clickable || "share" in n.shortId || "app" in n.shortId
+        } ?: return null
+        return center(hit)
+    }
+
+    private fun center(n: UiNode) = (n.left + n.right) / 2 to (n.top + n.bottom) / 2
+
+    private fun tapPoint(svc: WaAccessibilityService, xy: Pair<Int, Int>): Boolean =
+        if (svc.whatsappInFront()) svc.tap(xy.first, xy.second) else svc.tapAt(xy.first, xy.second)
+
+    private fun fromFolderOr(out: JSONObject, pkg: String, bubble: VoiceBubble, error: String): JSONObject {
+        val file = voiceFiles.read(pkg, bubble.time)
+        if (file != null) return audioOut(out, file.first, file.second, "media_dir")
+        val detail = when (error) {
+            "timeout" -> "the share did not arrive"
+            else -> "WhatsApp did not offer Share, or wacr was not in the share sheet"
+        }
+        return out.put("ok", false).put("error", error).put("detail", detail)
+    }
+
+    private fun audioOut(out: JSONObject, bytes: ByteArray, mime: String, source: String): JSONObject {
+        try {
+            val dir = File(ctx.cacheDir, "voice")
+            dir.mkdirs()
+            dir.listFiles()?.forEach { it.delete() }
+            val ext = when {
+                "ogg" in mime || "opus" in mime -> "ogg"
+                "mpeg" in mime || "mp3" in mime -> "mp3"
+                "mp4" in mime || "m4a" in mime -> "m4a"
+                else -> "bin"
+            }
+            File(dir, "note.$ext").writeBytes(bytes)
+        } catch (_: Exception) {
+        }
+        return out.put("ok", true).put("source", source).put("mime", mime)
+            .put("audio_base64", Base64.getEncoder().encodeToString(bytes))
+    }
+
+    /** Leave a selection or the share sheet, then the caller goes home. One back from a sheet is enough. */
+    private fun clearSelection(svc: WaAccessibilityService) {
+        val pkg = relay.config.waPackage
+        repeat(3) {
+            val rootPkg = svc.rootPackage()
+            val selecting = rootPkg == pkg &&
+                svc.snapshot()?.walk()?.any { it.shortId == "action_mode_bar" } == true
+            if (!selecting && (rootPkg == pkg || rootPkg == null)) return
+            svc.back()
+            pause(350)
+            if (!selecting) return
         }
     }
 

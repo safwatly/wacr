@@ -3,6 +3,15 @@ package app.wacr.core
 import org.json.JSONObject
 import java.util.IdentityHashMap
 
+/** A voice-note bubble. [top] orders it on screen; [pressX]/[pressY] is where a long-press selects it. */
+data class VoiceBubble(
+    val time: String,
+    val duration: String?,
+    val top: Int,
+    val pressX: Int,
+    val pressY: Int,
+)
+
 /** One bubble scraped from an open WhatsApp conversation. [top] is screen position, not sent on the API. */
 data class ChatLine(
     val fromMe: Boolean,
@@ -89,6 +98,37 @@ object ConversationParser {
         }
         walk(root)
         return rows.mapNotNull { parseRow(it) }.sortedBy { it.top }
+    }
+
+    /** Voice bubbles currently on screen, oldest (top) first. */
+    fun voiceBubbles(root: UiNode): List<VoiceBubble> {
+        val rows = ArrayList<UiNode>()
+        fun walk(n: UiNode) {
+            if (isDivider(n)) return
+            if (isBubble(n)) {
+                rows.add(n)
+                return
+            }
+            n.children.forEach { walk(it) }
+        }
+        walk(root)
+        return rows.mapNotNull { voiceBubble(it) }.sortedBy { it.top }
+    }
+
+    private fun voiceBubble(row: UiNode): VoiceBubble? {
+        val line = parseRow(row) ?: return null
+        if (line.kind != "voice") return null
+        val body = row.walk().firstOrNull {
+            it.shortId in setOf("audio_seekbar", "voice_note", "duration") && it.right > it.left && it.bottom > it.top
+        }
+        val target = body ?: row
+        val pressX = if (body != null) {
+            (target.left + target.right) / 2
+        } else {
+            target.left + (target.right - target.left) * 2 / 3
+        }
+        val pressY = (target.top + target.bottom) / 2
+        return VoiceBubble(line.time, line.duration, row.top, pressX, pressY)
     }
 
     /**
