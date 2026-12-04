@@ -1,5 +1,6 @@
 package app.wacr.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,18 +12,20 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class CommandLoopTest {
     private val token = "0123456789abcdef0123456789abcdef"
 
-    private class Fake : Backend {
+    private open class Fake : Backend {
         val calls = mutableListOf<String>()
         /** When set, sendText echoes the text so two sends are distinguishable in the posted body. */
         var echoText = false
         override fun health() = JSONObject().put("ok", true)
-        override fun sendText(target: Target, text: String): JSONObject {
+        open override fun sendText(target: Target, text: String): JSONObject {
             calls += "text:$target:$text"
             val result = JSONObject().put("ok", true).put("send_pressed", true).put("delivered_tick", true)
             if (echoText) result.put("text", text)
@@ -82,6 +85,7 @@ class CommandLoopTest {
         pollWaitS: Int = 0,
         onStatus: (String) -> Unit = {},
         now: () -> Long = { 5_000_000L },
+        random: () -> Double = { 0.0 },
     ): CommandLoop {
         return CommandLoop(
             baseUrl,
@@ -91,7 +95,7 @@ class CommandLoopTest {
             journal,
             onStatus,
             sleep,
-            { 0.0 },
+            random,
             pollWaitS,
         )
     }
@@ -242,30 +246,163 @@ class CommandLoopTest {
         assertEquals("again", JSONObject(posts[2]).getJSONObject("body").getString("text"))
     }
 
-    @Test fun startedPhasePostsExecutionLost() {
-        val fake = Fake()
-        val store = MemoryJournalStore()
-        store.save(
-            // spec_hash of POST /send_to_contact body contact=15550001111 text=hello
-            """[{"id":"cmd-send-0001","spec_hash":"5643aa5c0c5704d00d075725b5ff03b58c17dbf712d03853b3d1c51ab1268409","phase":"started","status":0,"body":"","acked":false,"updated_ms":1}]""",
-        )
-        val journal = CommandJournal(store, { 5L })
-        val transport = ScriptTransport()
-        val posts = mutableListOf<String>()
-        transport.onRequest = { method, _, body ->
-            if (method == "GET") {
-                TransportResponse(200, """{"v":1,"command":{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"hello"},"lease_s":240,"attempt":1}}""")
-            } else {
-                posts += body ?: ""
-                TransportResponse(200, """{"v":1,"state":"done","duplicate":false}""")
+    @Test fun restartFromJournalFilePostsExecutionLost() {
+        val dir = Files.createTempDirectory("wacr-journal").toFile()
+        try {
+            val file = File(dir, "command-journal.json")
+            val id = "cmd-send-0001"
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val blockedFirst = AtomicBoolean(false)
+            val fake = object : Fake() {
+                override fun sendText(target: Target, text: String): JSONObject {
+                    // Count a call only once phase=started for this id is already on disk.
+                    if (!journalHas(file, id) { it.getString("phase") == "started" }) {
+                        throw IllegalStateException("disk has no started row when send begins")
+                    }
+                    calls += "text:$target:$text"
+                    if (blockedFirst.compareAndSet(false, true)) {
+                        entered.countDown()
+                        release.await()
+                    }
+                    return JSONObject().put("ok", true).put("send_pressed", true).put("delivered_tick", true)
+                }
             }
+            val firstTransport = ScriptTransport()
+            firstTransport.onRequest = { method, _, _ ->
+                if (method == "GET") {
+                    TransportResponse(200, polledCommand(id))
+                } else {
+                    TransportResponse(200, """{"v":1,"state":"done","duplicate":false}""")
+                }
+            }
+            val first = loop(fake, firstTransport, CommandJournal(FileJournalStore(file), { 1L }))
+            val crash = AtomicReference<Throwable?>()
+            val worker = Thread {
+                try {
+                    first.runOnce()
+                } catch (t: Throwable) {
+                    crash.set(t)
+                }
+            }
+            worker.isDaemon = true
+            worker.name = "wacr-restart"
+            worker.start()
+            try {
+                var sawStart = false
+                val deadline = System.currentTimeMillis() + 2_000
+                while (System.currentTimeMillis() < deadline) {
+                    if (entered.await(20, TimeUnit.MILLISECONDS)) {
+                        sawStart = true
+                        break
+                    }
+                    if (!worker.isAlive) break
+                }
+                assertTrue(
+                    "disk has no started row when send begins: ${journalText(file)} crash=${crash.get()}",
+                    sawStart,
+                )
+                assertTrue(journalHas(file, id) { it.getString("phase") == "started" })
+                assertEquals(1, fake.calls.size)
+
+                val posts = mutableListOf<String>()
+                val secondTransport = ScriptTransport()
+                secondTransport.onRequest = { method, _, body ->
+                    if (method == "GET") {
+                        TransportResponse(200, polledCommand(id))
+                    } else {
+                        posts += body ?: ""
+                        TransportResponse(200, """{"v":1,"state":"done","duplicate":false}""")
+                    }
+                }
+                val second = loop(fake, secondTransport, CommandJournal(FileJournalStore(file), { 2L }))
+                second.runOnce()
+                assertEquals(1, fake.calls.size)
+                val posted = JSONObject(posts.single())
+                assertEquals(409, posted.getInt("status"))
+                assertEquals("execution_lost", posted.getJSONObject("body").getString("error"))
+                assertFalse(posted.getJSONObject("body").getBoolean("ok"))
+            } finally {
+                release.countDown()
+                worker.join(5_000)
+            }
+        } finally {
+            dir.deleteRecursively()
         }
-        loop(fake, transport, journal).runOnce()
-        assertTrue(fake.calls.isEmpty())
-        val posted = JSONObject(posts.single())
-        assertEquals(409, posted.getInt("status"))
-        assertEquals("execution_lost", posted.getJSONObject("body").getString("error"))
-        assertFalse(posted.getJSONObject("body").getBoolean("ok"))
+    }
+
+    @Test fun failedResultIsRetriedBeforeNextPoll() {
+        val dir = Files.createTempDirectory("wacr-journal").toFile()
+        try {
+            val file = File(dir, "journal.json")
+            val id = "cmd-send-0001"
+            val transport = ScriptTransport()
+            val posts = mutableListOf<String>()
+            var polls = 0
+            transport.onRequest = { method, _, body ->
+                if (method == "GET") {
+                    polls += 1
+                    if (polls == 1) {
+                        TransportResponse(200, polledCommand(id))
+                    } else {
+                        TransportResponse(200, """{"v":1,"command":null}""")
+                    }
+                } else {
+                    posts += body ?: ""
+                    TransportResponse(500, """{"v":1,"ok":false}""")
+                }
+            }
+            val cmd = loop(Fake(), transport, CommandJournal(FileJournalStore(file), { 10L }))
+            cmd.runOnce()
+            assertEquals(1, posts.size)
+            assertFalse(journalAcked(file, id))
+            val mark = transport.calls.size
+            cmd.runOnce()
+            val followed = transport.calls.drop(mark)
+            assertEquals("POST", followed.first().first)
+            assertTrue(followed.first().second.contains("/$id/result"))
+            val pollAt = followed.indexOfFirst { it.first == "GET" }
+            assertTrue("result POST did not precede the next poll: $followed", pollAt > 0)
+            assertEquals(2, posts.size)
+            val first = JSONObject(posts[0])
+            val retry = JSONObject(posts[1])
+            assertEquals(first.getInt("status"), retry.getInt("status"))
+            assertEquals(first.getJSONObject("body").toString(), retry.getJSONObject("body").toString())
+            assertFalse(journalAcked(file, id))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun result404AndConflictAreAckedOnce() {
+        runResultAckCase(404, """{"v":1,"ok":false,"error":"not_found"}""", expectAck = true)
+        runResultAckCase(409, """{"v":1,"ok":false,"error":"result_conflict"}""", expectAck = true)
+        runResultAckCase(409, """{"v":1,"ok":false,"error":"nope"}""", expectAck = false)
+    }
+
+    @Test fun backoffStaysWithinCap() {
+        val transport = ScriptTransport()
+        transport.onRequest = { _, _, _ -> TransportResponse(500, """{"ok":false}""") }
+        val sleeps = mutableListOf<Long>()
+        lateinit var running: CommandLoop
+        running = loop(
+            Fake(),
+            transport,
+            sleep = { ms ->
+                sleeps += ms
+                if (sleeps.size >= 8) running.requestStop()
+            },
+            random = { 0.999999999 },
+        )
+        running.run()
+        assertEquals(8, sleeps.size)
+        for (ms in sleeps) {
+            assertTrue("sleep $ms exceeds 36000; recorded=$sleeps", ms <= 36_000L)
+        }
+        assertTrue(
+            "capped band not reached: $sleeps",
+            sleeps.drop(5).isNotEmpty() && sleeps.drop(5).all { it >= 24_000L },
+        )
     }
 
     @Test fun shortTokenDoesNotCallBackend() {
@@ -287,13 +424,13 @@ class CommandLoopTest {
     }
 
     @Test fun emptyRelayUrlMakesNoConnection() {
-        val fake = Fake()
-        val transport = ScriptTransport()
-        var slept = 0L
-        loop(fake, transport, baseUrl = { "   " }, sleep = { slept = it }).runOnce()
-        assertEquals(0, transport.calls.size)
-        assertEquals(5_000L, slept)
-        assertTrue(fake.calls.isEmpty())
+        for (url in listOf("", "   ")) {
+            val fake = Fake()
+            val transport = ScriptTransport()
+            loop(fake, transport, baseUrl = { url }).runOnce()
+            assertEquals(0, transport.calls.size)
+            assertTrue(fake.calls.isEmpty())
+        }
     }
 
     @Test fun relayUrlNormalize() {
@@ -302,6 +439,74 @@ class CommandLoopTest {
         assertEquals("", RelayUrl.normalize("http://user:pass@host/"))
         assertEquals("", RelayUrl.normalize("https://host/path?token=abc"))
         assertEquals("", RelayUrl.normalize("ftp://host"))
+    }
+
+    private fun polledCommand(id: String, text: String = "hello"): String {
+        return """{"v":1,"command":{"v":1,"id":"$id","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"$text"},"lease_s":240,"attempt":1}}"""
+    }
+
+    private fun runResultAckCase(status: Int, responseBody: String, expectAck: Boolean) {
+        val dir = Files.createTempDirectory("wacr-ack").toFile()
+        try {
+            val file = File(dir, "journal.json")
+            val id = "cmd-send-0001"
+            val transport = ScriptTransport()
+            val posts = mutableListOf<String>()
+            var polls = 0
+            transport.onRequest = { method, _, body ->
+                if (method == "GET") {
+                    polls += 1
+                    if (polls == 1) {
+                        TransportResponse(200, polledCommand(id))
+                    } else {
+                        TransportResponse(200, """{"v":1,"command":null}""")
+                    }
+                } else {
+                    posts += body ?: ""
+                    TransportResponse(status, responseBody)
+                }
+            }
+            val cmd = loop(Fake(), transport, CommandJournal(FileJournalStore(file), { 4L }))
+            cmd.runOnce()
+            assertEquals("$status $responseBody", 1, posts.size)
+            assertEquals("$status $responseBody acked", expectAck, journalAcked(file, id))
+            cmd.runOnce()
+            val again = if (expectAck) 1 else 2
+            assertEquals("$status $responseBody posts", again, posts.size)
+            assertEquals(expectAck, journalAcked(file, id))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun journalText(file: File): String = if (file.isFile) file.readText() else ""
+
+    private fun journalRows(file: File): JSONArray {
+        val text = journalText(file)
+        if (text.isBlank()) return JSONArray()
+        return JSONArray(text)
+    }
+
+    private fun journalHas(file: File, id: String, pred: (JSONObject) -> Boolean): Boolean {
+        val rows = try {
+            journalRows(file)
+        } catch (_: Exception) {
+            return false
+        }
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            if (row.optString("id") == id && pred(row)) return true
+        }
+        return false
+    }
+
+    private fun journalAcked(file: File, id: String): Boolean {
+        val rows = journalRows(file)
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            if (row.getString("id") == id) return row.getBoolean("acked")
+        }
+        error("missing journal row $id in ${journalText(file)}")
     }
 
     private fun keysOf(obj: JSONObject): Set<String> {

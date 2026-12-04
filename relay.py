@@ -46,7 +46,18 @@ ERROR_STATUS = {
 
 
 def now_ms() -> int:
-    return int(time.time() * 1000)
+    """Lease clock. An optional WACR_RELAY_CLOCK_FILE holds integer epoch milliseconds.
+
+    When that env var is unset, this is time.time. Production does not set it.
+    """
+    clock_file = os.environ.get("WACR_RELAY_CLOCK_FILE")
+    if not clock_file:
+        return int(time.time() * 1000)
+    try:
+        with open(clock_file, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return int(time.time() * 1000)
 
 
 def is_int(value) -> bool:
