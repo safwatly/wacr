@@ -28,16 +28,18 @@ echo "sdk.dir=$HOME/android-sdk" > local.properties   # needs platforms;android-
 
 1. Install the APK (`adb install app-debug.apk`, or copy it over and open it).
 2. Open **wacr**. The relay starts as a foreground service (a small ongoing notification).
-3. **Android 13+ only:** sideloaded apps cannot turn on accessibility until you open
-   *App info → ⋮ → Allow restricted settings*. The app has a button for App info.
-4. Tap **Grant notification access** and turn on *wacr WhatsApp listener*.
-5. Tap **Enable accessibility service** and turn on *wacr WhatsApp control*.
-6. Tap **Allow phone state**. Without it the call guard fails closed and every send is refused.
-7. Tap **Battery: don't optimise wacr**, so Android does not kill the relay.
-8. Fill in the webhook URL and key (optional), the bind address, and your own number (for
-   `contact: "self"`). Tap **Save and (re)start relay**.
-9. Tap **Show API token** and copy it to the computer that will call the API. It is shown nowhere else
-   and is never logged. **New API token** replaces it.
+3. The blocked header pill is **Allow notification access**. Tap it and turn on *wacr WhatsApp listener*.
+4. In the **Access** card, accessibility, phone state, battery, and app info are rows. Tap
+   **Accessibility service** and turn on *wacr WhatsApp control*. Tap **Phone state**. Without it the
+   call guard fails closed and every send is refused. Tap **Battery**, so Android does not kill the
+   relay. Tap **App info** for the system page. **Android 13+ only:** sideloaded apps cannot turn on
+   accessibility until you open the **App info** row, then *⋮ → Allow restricted settings*.
+5. Webhook URL, webhook key, and command relay URL are in **Forwarding**. The webhook is optional. An empty command relay URL leaves the dial-out loop off. The phone uses the API token on this screen as `WACR_RELAY_TOKEN` on the computer that runs `relay.py`. There is no second token field.
+6. Bind address, port, and your number (for `contact: "self"`) are under **Advanced**. Tap **Advanced**
+   to open it.
+7. Tap **Save and restart**.
+8. Tap **Show API token** and copy the token line to the computer that will call the API. It is shown
+   nowhere else and is never logged. It then reads **Hide API token**. **Replace API token** replaces it.
 
 The API listens on `127.0.0.1:8765` by default, so only apps on the phone can reach it. To call it from
 another machine, set the bind address to the phone's private VPN or LAN address (or `0.0.0.0`). The API

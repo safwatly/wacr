@@ -7,12 +7,15 @@ import sys
 
 from wacr.config import CFG, require_device
 
-A = [CFG["adb_bin"], "-s", require_device(), "shell"]
+
+def adb_shell():
+    return [CFG["adb_bin"], "-s", require_device(), "shell"]
 
 
 def dump():
-    subprocess.run(A + ["uiautomator", "dump", "/sdcard/wacr-ui.xml"], capture_output=True)
-    x = subprocess.run(A + ["cat", "/sdcard/wacr-ui.xml"], capture_output=True, text=True).stdout
+    shell = adb_shell()
+    subprocess.run(shell + ["uiautomator", "dump", "/sdcard/wacr-ui.xml"], capture_output=True)
+    x = subprocess.run(shell + ["cat", "/sdcard/wacr-ui.xml"], capture_output=True, text=True).stdout
     out = []
     for n in re.findall(r"<node [^>]*>", x):
         def g(k):
@@ -23,7 +26,16 @@ def dump():
     return out
 
 
+def _usage(code: int) -> None:
+    print(__doc__)
+    sys.exit(code)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        _usage(2)
+    if sys.argv[1] in ("-h", "--help"):
+        _usage(0)
     cmd = sys.argv[1]
     nodes = dump()
     if cmd == "dump":
@@ -37,7 +49,7 @@ if __name__ == "__main__":
         if (n[key].endswith(v) if key == "r" else n[key] == v) and len(n["b"]) == 4:
             x = (n["b"][0] + n["b"][2]) // 2
             y = (n["b"][1] + n["b"][3]) // 2
-            subprocess.run(A + ["input", "tap", str(x), str(y)])
+            subprocess.run(adb_shell() + ["input", "tap", str(x), str(y)])
             print("tapped", v, x, y)
             sys.exit()
     print("NOTFOUND", v)

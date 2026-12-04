@@ -64,5 +64,5 @@ CFG = load()
 
 def require_device() -> str:
     if not CFG["adb_serial"]:
-        raise SystemExit("NO_ADB_SERIAL set adb_serial in config.json or WACR_ADB")
+        raise SystemExit("NO_ADB_SERIAL set adb_serial in config.json or WACR_ADB. Copy config.json.example and set adb_serial, or export WACR_ADB.")
     return CFG["adb_serial"]
