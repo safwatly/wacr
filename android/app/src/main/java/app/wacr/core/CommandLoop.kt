@@ -90,8 +90,9 @@ class CommandJournal(
 
     fun unacked(): List<JournalRow> = rows.filter { it.phase == "done" && !it.acked }
 
-    /** Flush phase=started before the caller runs the command. */
+    /** Flush phase=started before the caller runs the command. One row per id. */
     fun begin(id: String, specHash: String) {
+        rows.removeAll { it.id == id }
         rows += JournalRow(id, specHash, "started", 0, "", false, clock())
         flush()
     }
@@ -251,7 +252,7 @@ class CommandLoop(
     private fun execute(auth: String, cmd: Inbound) {
         val existing = journal.get(cmd.id)
         when {
-            existing == null -> {
+            existing == null || existing.specHash != cmd.specHash -> {
                 journal.begin(cmd.id, cmd.specHash)
                 val resp = router.handle(cmd.method, cmd.path, cmd.query, "Bearer " + token(), cmd.bodyString)
                 journal.finish(cmd.id, resp.status, resp.body.toString())

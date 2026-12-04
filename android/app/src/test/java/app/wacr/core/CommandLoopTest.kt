@@ -19,10 +19,14 @@ class CommandLoopTest {
 
     private class Fake : Backend {
         val calls = mutableListOf<String>()
+        /** When set, sendText echoes the text so two sends are distinguishable in the posted body. */
+        var echoText = false
         override fun health() = JSONObject().put("ok", true)
         override fun sendText(target: Target, text: String): JSONObject {
             calls += "text:$target:$text"
-            return JSONObject().put("ok", true).put("send_pressed", true).put("delivered_tick", true)
+            val result = JSONObject().put("ok", true).put("send_pressed", true).put("delivered_tick", true)
+            if (echoText) result.put("text", text)
+            return result
         }
         override fun sendPdf(target: Target, fileName: String, bytes: ByteArray): JSONObject {
             calls += "pdf:$fileName:${bytes.size}"
@@ -59,8 +63,12 @@ class CommandLoopTest {
         override fun closeActive() {}
     }
 
-    private fun router(backend: Backend, tokenProvider: () -> String = { token }): ApiRouter {
-        val limiter = RateLimiter(MemoryRateStore(), { 90 }, { 30 }, { 5_000_000L }, ZoneOffset.UTC)
+    private fun router(
+        backend: Backend,
+        tokenProvider: () -> String = { token },
+        now: () -> Long = { 5_000_000L },
+    ): ApiRouter {
+        val limiter = RateLimiter(MemoryRateStore(), { 90 }, { 30 }, now, ZoneOffset.UTC)
         return ApiRouter(tokenProvider, backend, { null }, limiter, { emptyList() })
     }
 
@@ -73,11 +81,12 @@ class CommandLoopTest {
         sleep: (Long) -> Unit = {},
         pollWaitS: Int = 0,
         onStatus: (String) -> Unit = {},
+        now: () -> Long = { 5_000_000L },
     ): CommandLoop {
         return CommandLoop(
             baseUrl,
             tokenProvider,
-            router(backend, tokenProvider),
+            router(backend, tokenProvider, now),
             transport,
             journal,
             onStatus,
@@ -190,11 +199,55 @@ class CommandLoopTest {
         assertTrue(second.getJSONObject("body").getBoolean("send_pressed"))
     }
 
+    @Test fun differentSpecSameIdRunsAgain() {
+        val fake = Fake().also { it.echoText = true }
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        val hello = """{"v":1,"command":{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"hello"},"lease_s":240,"attempt":1}}"""
+        val again = """{"v":1,"command":{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"again"},"lease_s":240,"attempt":1}}"""
+        var polls = 0
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                val payload = if (polls == 0) hello else again
+                polls += 1
+                TransportResponse(200, payload)
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"id":"cmd-send-0001","state":"done","duplicate":false,"status":200,"body":{"ok":true}}""")
+            }
+        }
+        var now = 5_000_000L
+        val cmd = loop(fake, transport, now = { now })
+        cmd.runOnce()
+        now += 120_000L
+        cmd.runOnce()
+        assertEquals(
+            listOf(
+                "text:Number(digits=15550001111):hello",
+                "text:Number(digits=15550001111):again",
+            ),
+            fake.calls.toList(),
+        )
+        assertEquals(2, posts.size)
+        assertEquals(200, JSONObject(posts[1]).getInt("status"))
+        assertEquals("again", JSONObject(posts[1]).getJSONObject("body").getString("text"))
+        cmd.runOnce()
+        assertEquals(
+            listOf(
+                "text:Number(digits=15550001111):hello",
+                "text:Number(digits=15550001111):again",
+            ),
+            fake.calls.toList(),
+        )
+        assertEquals("again", JSONObject(posts[2]).getJSONObject("body").getString("text"))
+    }
+
     @Test fun startedPhasePostsExecutionLost() {
         val fake = Fake()
         val store = MemoryJournalStore()
         store.save(
-            """[{"id":"cmd-send-0001","spec_hash":"x","phase":"started","status":0,"body":"","acked":false,"updated_ms":1}]""",
+            // spec_hash of POST /send_to_contact body contact=15550001111 text=hello
+            """[{"id":"cmd-send-0001","spec_hash":"5643aa5c0c5704d00d075725b5ff03b58c17dbf712d03853b3d1c51ab1268409","phase":"started","status":0,"body":"","acked":false,"updated_ms":1}]""",
         )
         val journal = CommandJournal(store, { 5L })
         val transport = ScriptTransport()
