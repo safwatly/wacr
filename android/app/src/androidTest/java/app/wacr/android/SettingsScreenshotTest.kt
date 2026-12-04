@@ -40,19 +40,22 @@ class SettingsScreenshotTest {
     @After
     fun clearOverride() {
         MainActivity.statusOverride = null
+        clearRelay()
     }
 
     @Test
     fun blocked() {
+        clearRelay()
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario.onActivity { activity ->
             assertEquals("Blocked", activity.findViewById<TextView>(R.id.verdict).text.toString())
-            assertEquals("BLOCKED", activity.findViewById<TextView>(R.id.verdict_chip).text.toString())
             assertEquals("Notification access is off.", activity.findViewById<TextView>(R.id.reason).text.toString())
             assertEquals("Blocked: phone permission is off", activity.findViewById<TextView>(R.id.fact_call_guard).text.toString())
             assertEquals("http://127.0.0.1:8765", activity.findViewById<TextView>(R.id.fact_api).text.toString())
             assertEquals("0 waiting", activity.findViewById<TextView>(R.id.fact_queue).text.toString())
             assertEquals("No post yet", activity.findViewById<TextView>(R.id.fact_last).text.toString())
+            assertEquals("Off", activity.findViewById<TextView>(R.id.fact_relay).text.toString())
+            assertEquals("", activity.findViewById<TextView>(R.id.field_relay_url).text.toString())
             assertEquals(View.GONE, activity.findViewById<View>(R.id.fact_api_error_row).visibility)
             assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.header_action).visibility)
             assertEquals("Allow notification access", activity.findViewById<TextView>(R.id.header_action).text.toString())
@@ -63,7 +66,8 @@ class SettingsScreenshotTest {
             assertEquals("Not connected.", activity.findViewById<TextView>(R.id.support_listener).text.toString())
             assertEquals(View.GONE, activity.findViewById<View>(R.id.advanced_body).visibility)
             assertEquals(View.GONE, activity.findViewById<View>(R.id.token_block).visibility)
-            assertNoRelay(activity)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.chevron_battery).visibility)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.chevron_app_info).visibility)
             assertNoHolo(activity)
         }
         idle()
@@ -74,6 +78,7 @@ class SettingsScreenshotTest {
 
     @Test
     fun ready() {
+        clearRelay()
         MainActivity.statusOverride = StatusOverride(
             notificationAccess = true,
             listenerConnected = true,
@@ -86,7 +91,6 @@ class SettingsScreenshotTest {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario.onActivity { activity ->
             assertEquals("Ready", activity.findViewById<TextView>(R.id.verdict).text.toString())
-            assertEquals("READY", activity.findViewById<TextView>(R.id.verdict_chip).text.toString())
             assertEquals("Listening on 127.0.0.1:8765.", activity.findViewById<TextView>(R.id.reason).text.toString())
             assertEquals("Idle", activity.findViewById<TextView>(R.id.fact_call_guard).text.toString())
             assertEquals(activity.getColor(R.color.ink), activity.findViewById<TextView>(R.id.fact_call_guard).currentTextColor)
@@ -103,7 +107,6 @@ class SettingsScreenshotTest {
             assertEquals("Connected.", activity.findViewById<TextView>(R.id.support_listener).text.toString())
             assertEquals("Running.", activity.findViewById<TextView>(R.id.support_accessibility).text.toString())
             assertEquals("Allowed.", activity.findViewById<TextView>(R.id.support_phone).text.toString())
-            assertNoRelay(activity)
             assertNoHolo(activity)
         }
         idle()
@@ -114,6 +117,7 @@ class SettingsScreenshotTest {
 
     @Test
     fun readySave() {
+        clearRelay()
         MainActivity.statusOverride = StatusOverride(
             notificationAccess = true,
             listenerConnected = true,
@@ -136,7 +140,6 @@ class SettingsScreenshotTest {
             val screenH = activity.resources.displayMetrics.heightPixels
             assertTrue("save top ${loc[1]}", loc[1] >= 0)
             assertTrue("save bottom ${loc[1] + save.height} vs $screenH", loc[1] + save.height <= screenH)
-            assertNoRelay(activity)
             assertNoHolo(activity)
         }
         idle()
@@ -146,7 +149,47 @@ class SettingsScreenshotTest {
     }
 
     @Test
+    fun relay() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        target.getSharedPreferences("wacr", Context.MODE_PRIVATE)
+            .edit()
+            .putString("relay_url", "https://relay.example.test")
+            .commit()
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scrollRelayIntoView(scenario)
+        scenario.onActivity { activity ->
+            val field = activity.findViewById<TextView>(R.id.field_relay_url)
+            assertEquals("https://relay.example.test", field.text.toString())
+            val fact = activity.findViewById<TextView>(R.id.fact_relay).text.toString()
+            assertTrue("relay fact was $fact", fact == "On" || fact.startsWith("On · "))
+            assertEquals(activity.getColor(R.color.ink), activity.findViewById<TextView>(R.id.fact_relay).currentTextColor)
+            field.setText("https://other.example.test")
+            activity.findViewById<View>(R.id.save_button).performClick()
+            assertEquals("https://other.example.test", Relay.get(activity).config.relayUrl)
+            assertEquals("https://other.example.test", field.text.toString())
+            val loc = IntArray(2)
+            field.getLocationOnScreen(loc)
+            val screenH = activity.resources.displayMetrics.heightPixels
+            assertTrue("relay field top ${loc[1]}", loc[1] >= 0)
+            assertTrue("relay field bottom ${loc[1] + field.height} vs $screenH", loc[1] + field.height <= screenH)
+        }
+        idle()
+        val card = File(extDir(), "relay-card.png")
+        val latch = CountDownLatch(1)
+        scenario.onActivity { activity ->
+            drawThrough(activity, activity.findViewById(R.id.forwarding_card), card)
+            latch.countDown()
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertTrue(card.exists() && card.length() > 1000)
+        saveFrame("relay")
+        hold("relay")
+        scenario.close()
+    }
+
+    @Test
     fun token() {
+        clearRelay()
         val target = InstrumentationRegistry.getInstrumentation().targetContext
         target.getSharedPreferences("wacr", Context.MODE_PRIVATE)
             .edit()
@@ -197,6 +240,7 @@ class SettingsScreenshotTest {
 
     @Test
     fun scrolled() {
+        clearRelay()
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario.onActivity { activity ->
             activity.findViewById<View>(R.id.advanced_header).performClick()
@@ -255,6 +299,29 @@ class SettingsScreenshotTest {
         idle()
     }
 
+    private fun scrollRelayIntoView(scenario: ActivityScenario<MainActivity>) {
+        val latch = CountDownLatch(1)
+        scenario.onActivity { activity ->
+            val scroll = activity.findViewById<ScrollView>(R.id.page)
+            val field = activity.findViewById<View>(R.id.field_relay_url)
+            scroll.post {
+                var y = 0
+                var v = field
+                while (v != scroll) {
+                    y += v.top
+                    val parent = v.parent
+                    if (parent !is View) break
+                    v = parent
+                }
+                val viewport = scroll.height - scroll.paddingTop - scroll.paddingBottom
+                scroll.scrollTo(0, (y - (viewport - field.height) / 2).coerceAtLeast(0))
+                latch.countDown()
+            }
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        idle()
+    }
+
     private fun scrollTokenIntoView(scenario: ActivityScenario<MainActivity>) {
         val latch = CountDownLatch(1)
         scenario.onActivity { activity ->
@@ -268,6 +335,33 @@ class SettingsScreenshotTest {
         }
         assertTrue(latch.await(5, TimeUnit.SECONDS))
         idle()
+    }
+
+    /** Draws the live page from the top through [end], so a system dialog cannot cover the field. */
+    private fun drawThrough(activity: Activity, end: View, file: File) {
+        val scroll = activity.findViewById<ScrollView>(R.id.page)
+        val content = scroll.getChildAt(0)
+        val bottom = offsetIn(content, end) + end.height + scroll.paddingBottom
+        val width = scroll.width
+        check(width > 0 && bottom > 0) { "layout not ready w=$width h=$bottom" }
+        val bmp = Bitmap.createBitmap(width, bottom, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.parseColor("#F8F4EE"))
+        canvas.translate(scroll.paddingLeft.toFloat(), 0f)
+        content.draw(canvas)
+        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun offsetIn(content: View, view: View): Int {
+        var y = 0
+        var v = view
+        while (v != content) {
+            y += v.top
+            val parent = v.parent
+            if (parent !is View) break
+            v = parent
+        }
+        return y
     }
 
     private fun drawLower(activity: Activity, file: File) {
@@ -310,24 +404,19 @@ class SettingsScreenshotTest {
     }
 
     private fun extDir(): File {
-        val dir = InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null)
-            ?: error("no external files dir")
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        // Emulated storage can be UNMOUNTABLE. Internal files are still pullable with run-as.
+        val dir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
         dir.mkdirs()
         return dir
     }
 
-    private fun assertNoRelay(activity: Activity) {
-        fun walk(v: View) {
-            if (v is TextView) {
-                val t = v.text?.toString().orEmpty()
-                assertFalse(t.contains("Command relay"))
-                assertFalse(t.contains("relay_url"))
-            }
-            if (v is ViewGroup) {
-                for (i in 0 until v.childCount) walk(v.getChildAt(i))
-            }
-        }
-        walk(activity.window.decorView)
+    private fun clearRelay() {
+        InstrumentationRegistry.getInstrumentation().targetContext
+            .getSharedPreferences("wacr", Context.MODE_PRIVATE)
+            .edit()
+            .remove("relay_url")
+            .commit()
     }
 
     private fun assertNoHolo(activity: Activity) {

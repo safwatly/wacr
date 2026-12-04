@@ -34,7 +34,7 @@ echo "sdk.dir=$HOME/android-sdk" > local.properties   # needs platforms;android-
    call guard fails closed and every send is refused. Tap **Battery**, so Android does not kill the
    relay. Tap **App info** for the system page. **Android 13+ only:** sideloaded apps cannot turn on
    accessibility until you open the **App info** row, then *⋮ → Allow restricted settings*.
-5. Webhook URL and webhook key are in **Forwarding**. Fill them in (optional).
+5. Webhook URL, webhook key, and command relay URL are in **Forwarding**. The webhook is optional. An empty command relay URL leaves the dial-out loop off. The phone uses the API token on this screen as `WACR_RELAY_TOKEN` on the computer that runs `relay.py`. There is no second token field.
 6. Bind address, port, and your number (for `contact: "self"`) are under **Advanced**. Tap **Advanced**
    to open it.
 7. Tap **Save and restart**.
@@ -91,8 +91,31 @@ Errors: `401 unauthorized`, `400 title_not_supported` (chat names are not resolv
 `429 SEND_TOO_SOON` / `DAILY_CAP` / `SEND_IN_PROGRESS` with `retry_after_s`, `502` when WhatsApp did
 not confirm the send. A send that cannot prove it opened the intended chat returns `chat_not_verified`.
 
+## Command relay
+
+An empty command relay URL turns the dial-out loop off: it does not open a socket. The local API above is unchanged.
+
+Run `relay.py` (repo root) with the token the app shows:
+
+```bash
+WACR_RELAY_TOKEN="$TOKEN" python3 relay.py --bind 127.0.0.1 --port 8787
+```
+
+`http://127.0.0.1:8787` is only useful when that process runs on the phone. From another machine, set a URL the phone can reach, and use https if the host is public. The phone polls and posts results. A command is the envelope `method`, `path`, `query`, `body` — not a named action.
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"hello"}}' \
+  http://127.0.0.1:8787/v1/commands
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8787/v1/commands/cmd-send-0001?wait=25"
+```
+
+Voice notes are still not a route. Regenerating the API token does not update a relay that is already running; polls stay unauthorized until `WACR_RELAY_TOKEN` matches.
+
 ## Safety
 
+- A relayed command is `ApiRouter.handle` of the same route.
 - **Call guard.** Every send, PDF, quick reply, and chat-list launch is refused while a cellular call
   is ringing or active (`TelephonyManager`) or any app holds a call audio mode (catches WhatsApp and
   other VoIP calls). It is checked before opening the chat and again right before tapping Send. No

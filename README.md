@@ -63,7 +63,7 @@ Config keys (env overrides: `WACR_ADB`, `WACR_HUB_HEALTH`, `WACR_GATE`, `WACR_WE
 | `hub_health_url` | optional call-hub `/health`; gate needs `call.busy` false. Empty = only check `mCallState` |
 | `gate_script` | default `./gate.sh` |
 | `webhook_url`, `webhook_key` | receive watcher target. Prefer the key in env `WACR_WEBHOOK_KEY` |
-| `denylist` | chat names the watcher ignores (substring, case-insensitive) |
+| `denylist` | exact chat title or shade key the watcher ignores (case-insensitive) |
 | `watch_interval_s` | watcher poll seconds (20) |
 | `watch_skip_when_busy` | skip watcher ticks during a live call (true) |
 | `min_send_gap_s` | minimum seconds between sends (90) |
@@ -112,28 +112,38 @@ Other gaps: no group-chat sending, no title search, no voice notes, `needle`-bas
 
 `daemon.py` reads `dumpsys notification --noredact` (one adb call per poll, **no screen polling, no UI
 actions**). It keeps the active WhatsApp MessagingStyle notifications, skips group summaries and
-non-message alerts, and POSTs the **same payload as wacdp's daemon** with the same headers
-(`Authorization: Bearer`, `X-Automation-Key`):
+non-message alerts, and POSTs the **same unread payload as wacdp's daemon**, one chat per request,
+with the same headers (`Authorization: Bearer`, `X-Automation-Key`, `User-Agent: gate-wa-listen/1.0`).
+Each unread POST also sends `X-Wacr-Delivery-Id`:
 
 ```json
 {"event":"unread","chats":[{"who":"Chat or group title","preview":"[Sender: ]last text","unread":2,"muted":false}]}
 {"event":"wedge","chats":[],"note":"adb/notifications: ..."}
 ```
 
-De-dupe key: chat key + `who|unread|preview|last message time`; a chat whose notification disappears
-(read or dismissed) is forgotten so its next message posts again. Skips ticks while the hub reports a live call.
+`state/watcher-queue.json` is the copy. A shade entry disappearing does not drop it, and the record
+stays in the file after a successful POST and after give-up. The snooze runs only after that save.
+If the process dies after the webhook returns success and before the ack is written, the next tick
+sends that copy once more with the same `X-Wacr-Delivery-Id`. If the webhook cannot be reached,
+retries last until 24 hours from receipt; the row is then marked `given_up`. Acked, rejected, and
+given-up rows are removed 7 days after receipt, and a repeated snapshot after that prune is a new
+delivery. Hiding is a 2-minute `cmd notification snooze`. A returning entry is
+hidden again. This is not a screen tap and it does not change notification settings. WhatsApp
+notifications stay enabled. While the hub reports a live call the watcher does not read or snooze;
+a copy already saved can still be posted.
 
 ```bash
-python3 daemon.py --print                 # show what's parsed right now, nothing else
-python3 daemon.py --seed                  # mark the current shade as seen (no POST)
-python3 daemon.py --once --dry-run        # one tick, prints would_post JSON, never POSTs
+python3 daemon.py --print                 # show what's parsed right now; no queue, no snooze
+python3 daemon.py --seed                  # save the current shade as already handled (no POST, no snooze)
+python3 daemon.py --once --dry-run        # one tick; prints would_post and would_dismiss; writes nothing
 # LIVE, only when you decide to (needs webhook_url + WACR_WEBHOOK_KEY):
 nohup env WACR_WEBHOOK_KEY=... python3 daemon.py >> logs/watcher.out 2>&1 &
 ```
 
-Limits: notifications exist only while WhatsApp shows them. Muted chats usually post no notification
-(so `muted` is always `false`). Dismissing the shade or Do Not Disturb hides messages from the watcher.
-Notification text can be long-redacted on locked screens; `--noredact` needs shell/adb privileges.
+Limits: the watcher only learns about a chat while WhatsApp puts it on the shade. Muted chats usually
+post no notification (so `muted` is always `false`). Do Not Disturb can keep a message off the shade,
+so it is never copied. Notification text can be long-redacted on locked screens; `--noredact` needs
+shell/adb privileges.
 
 ## Layout
 

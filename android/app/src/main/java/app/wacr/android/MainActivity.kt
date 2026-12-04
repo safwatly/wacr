@@ -18,7 +18,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.ImageView
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -44,7 +43,6 @@ data class StatusOverride(
 /** Settings screen. The API token is only ever shown here. */
 class MainActivity : Activity() {
     private lateinit var verdict: TextView
-    private lateinit var verdictChip: TextView
     private lateinit var reason: TextView
     private lateinit var factCallGuard: TextView
     private lateinit var factApi: TextView
@@ -53,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var factApiError: TextView
     private lateinit var factQueue: TextView
     private lateinit var factLast: TextView
+    private lateinit var factRelay: TextView
     private lateinit var headerAction: MaterialButton
     private lateinit var saveButton: MaterialButton
     private lateinit var savedNote: TextView
@@ -133,7 +132,6 @@ class MainActivity : Activity() {
 
     private fun bindViews() {
         verdict = findViewById(R.id.verdict)
-        verdictChip = findViewById(R.id.verdict_chip)
         reason = findViewById(R.id.reason)
         factCallGuard = findViewById(R.id.fact_call_guard)
         factApi = findViewById(R.id.fact_api)
@@ -142,6 +140,7 @@ class MainActivity : Activity() {
         factApiError = findViewById(R.id.fact_api_error)
         factQueue = findViewById(R.id.fact_queue)
         factLast = findViewById(R.id.fact_last)
+        factRelay = findViewById(R.id.fact_relay)
         headerAction = findViewById(R.id.header_action)
         saveButton = findViewById(R.id.save_button)
         savedNote = findViewById(R.id.saved_note)
@@ -166,9 +165,9 @@ class MainActivity : Activity() {
         val c = Relay.get(this).config
         val text = InputType.TYPE_CLASS_TEXT
         val num = InputType.TYPE_CLASS_NUMBER
-        // Command relay URL slot: wire relay_url under webhook_key when Config.relayUrl exists.
         bindField("webhook_url", R.id.field_webhook_url, c.webhookUrl, InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_CLASS_TEXT)
         bindField("webhook_key", R.id.field_webhook_key, c.webhookKey, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        bindField("relay_url", R.id.field_relay_url, c.relayUrl, InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_CLASS_TEXT)
         bindField("bind_host", R.id.field_bind_host, c.bindHost, text)
         bindField("port", R.id.field_port, c.port.toString(), num)
         bindField("min_send_gap_s", R.id.field_min_send_gap_s, c.minSendGapS.toString(), num)
@@ -238,6 +237,7 @@ class MainActivity : Activity() {
         fun v(k: String) = fields[k]?.text?.toString()?.trim().orEmpty()
         c.webhookUrl = v("webhook_url")
         c.webhookKey = v("webhook_key")
+        c.relayUrl = v("relay_url")
         c.bindHost = v("bind_host")
         v("port").toIntOrNull()?.let { c.port = it }
         v("min_send_gap_s").toLongOrNull()?.let { c.minSendGapS = it }
@@ -263,10 +263,6 @@ class MainActivity : Activity() {
         val port = r.config.port
 
         verdict.text = getString(if (ready) R.string.verdict_ready else R.string.verdict_blocked)
-        verdictChip.setChip(
-            if (ready) ChipTone.READY else ChipTone.BLOCKED,
-            getString(if (ready) R.string.chip_ready else R.string.chip_blocked),
-        )
         reason.text = when {
             !notif -> getString(R.string.reason_notification)
             !a11y -> getString(R.string.reason_accessibility)
@@ -296,6 +292,9 @@ class MainActivity : Activity() {
         val last = webhookPaint(lastStatus)
         factLast.text = last.text
         factLast.setTextColor(last.color)
+        val relayUrl = r.config.relayUrl
+        factRelay.text = relayFact(relayUrl, RelayService.commandStatus)
+        factRelay.setTextColor(getColor(R.color.ink))
 
         when {
             !notif -> showHeader(R.string.action_notification) { openNotificationAccess() }
@@ -347,6 +346,22 @@ class MainActivity : Activity() {
         busy.startsWith("call_state=") -> Painted(getString(R.string.guard_call), getColor(R.color.warn_text))
         busy.startsWith("audio_mode=") -> Painted(getString(R.string.guard_audio), getColor(R.color.warn_text))
         else -> Painted("Blocked: $busy", getColor(R.color.blocked_text))
+    }
+
+    /**
+     * View mapping only. commandStatus itself is unchanged.
+     * "ok" is the loop's healthy poll, so the fact stays "On".
+     * A thrown transport type is not a status a person can act on; the row says "unreachable".
+     */
+    private fun relayFact(url: String, status: String): String {
+        if (url.isEmpty()) return getString(R.string.relay_off)
+        val shown = when {
+            status.isEmpty() || status == "ok" -> ""
+            status == "unauthorized" -> status
+            status.endsWith("Exception") -> getString(R.string.relay_unreachable)
+            else -> status
+        }
+        return if (shown.isEmpty()) getString(R.string.relay_on) else getString(R.string.relay_on_status, shown)
     }
 
     /** View mapping only. lastWebhookStatus itself is unchanged. */
@@ -517,7 +532,6 @@ class MainActivity : Activity() {
     companion object {
         private const val STATE_ADVANCED = "advanced_open"
         private val CHIP_IDS = intArrayOf(
-            R.id.verdict_chip,
             R.id.chip_notification,
             R.id.chip_listener,
             R.id.chip_accessibility,

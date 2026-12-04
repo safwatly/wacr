@@ -13,6 +13,11 @@ import android.os.Build
 import android.os.IBinder
 import android.service.notification.NotificationListenerService
 import android.util.Log
+import app.wacr.core.CommandJournal
+import app.wacr.core.CommandLoop
+import app.wacr.core.FileJournalStore
+import app.wacr.core.HttpCommandTransport
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -33,6 +38,7 @@ class RelayService : Service() {
                 it.scheduleWithFixedDelay({ tick() }, 5, 30, TimeUnit.SECONDS)
             }
         }
+        startCommandLoop()
         return START_STICKY
     }
 
@@ -66,10 +72,33 @@ class RelayService : Service() {
     }
 
     override fun onDestroy() {
+        commandLoop?.requestStop()
         stopServer()
         timer?.shutdownNow()
         timer = null
         super.onDestroy()
+    }
+
+    private fun startCommandLoop() {
+        synchronized(RelayService::class.java) {
+            if (commandThread?.isAlive == true) return
+            val r = Relay.get(this)
+            val loop = CommandLoop(
+                baseUrl = { r.config.relayUrl },
+                token = { r.config.token },
+                router = r.router,
+                transport = HttpCommandTransport { r.config.relayUrl },
+                journal = CommandJournal(FileJournalStore(File(filesDir, "command-journal.json")), { System.currentTimeMillis() }),
+                onStatus = { commandStatus = it },
+                sleep = { Thread.sleep(it) },
+                random = { Math.random() },
+            )
+            commandLoop = loop
+            commandThread = Thread({ loop.run() }, "wacr-commands").apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 
     private fun startInForeground() {
@@ -80,7 +109,7 @@ class RelayService : Service() {
         )
         val n = Notification.Builder(this, CHANNEL)
             .setContentTitle("wacr relay running")
-            .setContentText("Local API and WhatsApp listener")
+            .setContentText("Local API, command relay, and WhatsApp listener")
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentIntent(open)
             .setOngoing(true)
@@ -96,6 +125,9 @@ class RelayService : Service() {
         const val CHANNEL = "wacr"
         const val ACTION_RESTART = "app.wacr.RESTART"
         @Volatile var lastServerError: String? = null
+        @Volatile var commandStatus: String = ""
+        @Volatile private var commandLoop: CommandLoop? = null
+        private var commandThread: Thread? = null
 
         fun start(ctx: Context, restart: Boolean = false) {
             val i = Intent(ctx, RelayService::class.java)

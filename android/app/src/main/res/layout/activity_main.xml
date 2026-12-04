@@ -45,18 +45,9 @@
                     <TextView
                         android:id="@+id/verdict"
                         style="@style/Text.Verdict"
-                        android:layout_width="0dp"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
                         android:text="@string/verdict_blocked" />
-
-                    <TextView
-                        android:id="@+id/verdict_chip"
-                        style="@style/Text.Chip"
-                        android:layout_marginStart="12dp"
-                        android:background="@drawable/bg_chip_blocked"
-                        android:text="@string/chip_blocked"
-                        android:textColor="@color/blocked_text" />
                 </LinearLayout>
 
                 <TextView
@@ -200,6 +191,32 @@
 
                         <TextView
                             android:id="@+id/fact_last"
+                            style="@style/Text.FactValue"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:layout_weight="1"
+                            android:gravity="end"
+                            android:textAlignment="viewEnd" />
+                    </LinearLayout>
+
+                    <View style="@style/Hairline" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:minHeight="@dimen/fact_min"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            style="@style/Text.FactLabel"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/fact_relay" />
+
+                        <TextView
+                            android:id="@+id/fact_relay"
                             style="@style/Text.FactValue"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
@@ -440,8 +457,9 @@
                     android:paddingBottom="10dp">
 
                     <LinearLayout
-                        android:layout_width="match_parent"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
+                        android:layout_weight="1"
                         android:orientation="vertical">
 
                         <TextView
@@ -457,6 +475,15 @@
                             android:layout_marginTop="2dp"
                             android:text="@string/support_battery" />
                     </LinearLayout>
+
+                    <ImageView
+                        android:id="@+id/chevron_battery"
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginStart="12dp"
+                        android:contentDescription="@null"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_chevron" />
                 </LinearLayout>
 
                 <View style="@style/Hairline" />
@@ -475,8 +502,9 @@
                     android:paddingBottom="10dp">
 
                     <LinearLayout
-                        android:layout_width="match_parent"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
+                        android:layout_weight="1"
                         android:orientation="vertical">
 
                         <TextView
@@ -492,6 +520,15 @@
                             android:layout_marginTop="2dp"
                             android:text="@string/support_app_info" />
                     </LinearLayout>
+
+                    <ImageView
+                        android:id="@+id/chevron_app_info"
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginStart="12dp"
+                        android:contentDescription="@null"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_chevron" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -564,7 +601,27 @@
                     android:layout_marginTop="@dimen/label_gap"
                     android:text="@string/support_webhook_key" />
 
-                <!-- Command relay URL slot: wire relay_url here, under the webhook key, when Config.relayUrl exists. -->
+                <TextView
+                    style="@style/Text.Label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/block_gap"
+                    android:text="@string/label_relay_url" />
+
+                <EditText
+                    android:id="@+id/field_relay_url"
+                    style="@style/Widget.Wacr.Field"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/label_gap"
+                    android:inputType="textUri" />
+
+                <TextView
+                    style="@style/Text.Support"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/label_gap"
+                    android:text="@string/support_relay_url" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

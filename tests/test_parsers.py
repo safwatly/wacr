@@ -23,7 +23,6 @@ class Notif(unittest.TestCase):
         self.assertEqual(a["last_time"], 1700000005000)
         self.assertTrue(g["group"])
         self.assertEqual(g["preview"], "Bob: lunch?")
-        self.assertEqual(notifications.wacdp_chats(chats)[0], {"who": "Alice Example", "preview": "see you, ok?", "unread": 2, "muted": False})
 
     def test_key_with_wrapped_tag(self):
         a = notifications.parse((FX / "notification_sample.txt").read_text(encoding="utf-8"))[0]

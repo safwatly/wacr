@@ -16,3 +16,6 @@ logs/
 !android/**/*.xml
 *.png
 !android/**/*.png
+wacr-relay-state.json
+wacr-relay-state.json.tmp
+wacr-relay-state.json.bad
