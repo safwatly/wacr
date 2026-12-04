@@ -896,20 +896,39 @@
                     android:layout_marginTop="4dp"
                     android:text="@string/token_support" />
 
-                <TextView
+                <LinearLayout
                     android:id="@+id/token_block"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/block_gap"
                     android:background="@drawable/bg_token"
-                    android:fontFamily="monospace"
-                    android:lineSpacingExtra="3dp"
+                    android:orientation="vertical"
                     android:padding="@dimen/token_pad"
-                    android:textColor="@color/token_text"
-                    android:textIsSelectable="true"
-                    android:textSize="13sp"
-                    android:typeface="monospace"
-                    android:visibility="gone" />
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/token_prefix"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="@string/bearer_prefix"
+                        android:textColor="@color/token_text"
+                        android:textIsSelectable="false"
+                        android:textSize="13sp"
+                        android:typeface="monospace" />
+
+                    <TextView
+                        android:id="@+id/token_value"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:fontFamily="monospace"
+                        android:lineSpacingExtra="3dp"
+                        android:textColor="@color/token_text"
+                        android:textIsSelectable="true"
+                        android:textSize="13sp"
+                        android:typeface="monospace" />
+                </LinearLayout>
 
                 <TextView
                     android:id="@+id/token_replaced"

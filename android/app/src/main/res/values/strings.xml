@@ -89,6 +89,6 @@
     <string name="show_token">Show API token</string>
     <string name="hide_token">Hide API token</string>
     <string name="replace_token">Replace API token</string>
-    <string name="bearer">Authorization: Bearer %1$s</string>
+    <string name="bearer_prefix">Authorization: Bearer</string>
     <string name="token_replaced">Token replaced. The old token is dead. Show it to copy the new value.</string>
 </resources>

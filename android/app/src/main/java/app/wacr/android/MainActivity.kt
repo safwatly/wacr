@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.res.ColorStateList
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -68,7 +67,8 @@ class MainActivity : Activity() {
     private lateinit var advancedBody: View
     private lateinit var advancedSummary: TextView
     private lateinit var advancedChevron: ImageView
-    private lateinit var tokenBlock: TextView
+    private lateinit var tokenBlock: View
+    private lateinit var tokenValue: TextView
     private lateinit var tokenShow: TextView
     private lateinit var tokenReplaced: TextView
     private val fields = LinkedHashMap<String, EditText>()
@@ -157,6 +157,7 @@ class MainActivity : Activity() {
         advancedSummary = findViewById(R.id.advanced_summary)
         advancedChevron = findViewById(R.id.advanced_chevron)
         tokenBlock = findViewById(R.id.token_block)
+        tokenValue = findViewById(R.id.token_value)
         tokenShow = findViewById(R.id.token_show)
         tokenReplaced = findViewById(R.id.token_replaced)
     }
@@ -212,10 +213,9 @@ class MainActivity : Activity() {
             savedNote.text = getString(R.string.saved_note)
             savedNote.visibility = View.VISIBLE
         }
-        tokenBlock.transformationMethod = BearerWrap()
         tokenShow.setOnClickListener {
             val show = tokenBlock.visibility != View.VISIBLE
-            tokenBlock.text = getString(R.string.bearer, Relay.get(this).config.token)
+            tokenValue.text = Relay.get(this).config.token
             tokenBlock.visibility = if (show) View.VISIBLE else View.GONE
             tokenShow.text = getString(if (show) R.string.hide_token else R.string.show_token)
             if (show) {
@@ -225,7 +225,7 @@ class MainActivity : Activity() {
         }
         findViewById<View>(R.id.token_replace).setOnClickListener {
             Relay.get(this).config.regenerateToken()
-            tokenBlock.text = getString(R.string.bearer, Relay.get(this).config.token)
+            tokenValue.text = Relay.get(this).config.token
             if (tokenBlock.visibility != View.VISIBLE) {
                 tokenReplaced.text = getString(R.string.token_replaced)
                 tokenReplaced.visibility = View.VISIBLE
@@ -467,7 +467,8 @@ class MainActivity : Activity() {
                     root.typeface = face(600, legacyBold = true)
                     root.letterSpacing = -0.02f
                 }
-                root.id == R.id.token_block -> root.typeface = Typeface.MONOSPACE
+                root.id == R.id.token_prefix || root.id == R.id.token_value ->
+                    root.typeface = Typeface.MONOSPACE
                 root.id in CHIP_IDS -> {
                     root.typeface = face(600, legacyBold = true)
                     root.letterSpacing = 0.06f
@@ -507,30 +508,6 @@ class MainActivity : Activity() {
         override fun afterTextChanged(s: Editable?) {
             updateAdvancedSummary()
         }
-    }
-
-    /** Display-only wraps. The raw text stays "Authorization: Bearer" plus the token, so a copy has no break characters. */
-    private class BearerWrap : android.text.method.TransformationMethod {
-        override fun getTransformation(source: CharSequence?, view: View?): CharSequence {
-            val s = source?.toString() ?: return ""
-            val marker = "Authorization: Bearer "
-            if (!s.startsWith(marker)) return s
-            val token = s.substring(marker.length)
-            val out = StringBuilder("Authorization: Bearer\n")
-            token.forEach { ch ->
-                out.append(ch)
-                out.append('\u200B')
-            }
-            return out
-        }
-
-        override fun onFocusChanged(
-            view: View?,
-            sourceText: CharSequence?,
-            focused: Boolean,
-            direction: Int,
-            previouslyFocusedRect: Rect?,
-        ) {}
     }
 
     private enum class ChipTone { READY, BLOCKED, WARN }

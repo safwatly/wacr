@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.text.Selection
+import android.text.Spannable
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ScrollView
@@ -16,6 +18,7 @@ import app.wacr.R
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.FixMethodOrder
 import org.junit.Test
@@ -110,6 +113,39 @@ class SettingsScreenshotTest {
     }
 
     @Test
+    fun readySave() {
+        MainActivity.statusOverride = StatusOverride(
+            notificationAccess = true,
+            listenerConnected = true,
+            accessibilityRunning = true,
+            busyReason = null,
+            serverError = null,
+            queueSize = 2,
+            lastWebhookStatus = "HTTP 200",
+        )
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scrollSaveIntoView(scenario)
+        scenario.onActivity { activity ->
+            assertEquals("Ready", activity.findViewById<TextView>(R.id.verdict).text.toString())
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.header_action).visibility)
+            val save = activity.findViewById<TextView>(R.id.save_button)
+            assertEquals("Save and restart", save.text.toString())
+            assertEquals(activity.getColor(R.color.white), save.currentTextColor)
+            val loc = IntArray(2)
+            save.getLocationOnScreen(loc)
+            val screenH = activity.resources.displayMetrics.heightPixels
+            assertTrue("save top ${loc[1]}", loc[1] >= 0)
+            assertTrue("save bottom ${loc[1] + save.height} vs $screenH", loc[1] + save.height <= screenH)
+            assertNoRelay(activity)
+            assertNoHolo(activity)
+        }
+        idle()
+        saveFrame("ready-save")
+        hold("ready-save")
+        scenario.close()
+    }
+
+    @Test
     fun token() {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
         target.getSharedPreferences("wacr", Context.MODE_PRIVATE)
@@ -123,18 +159,39 @@ class SettingsScreenshotTest {
         idle()
         scrollTokenIntoView(scenario)
         scenario.onActivity { activity ->
-            val block = activity.findViewById<TextView>(R.id.token_block)
+            val block = activity.findViewById<View>(R.id.token_block)
             assertEquals(View.VISIBLE, block.visibility)
-            val raw = block.text.toString()
-            assertTrue(raw.contains("Authorization: Bearer"))
-            assertTrue(raw.contains(FAKE_TOKEN))
-            assertFalse(raw.contains("\u200B"))
+            val prefix = activity.findViewById<TextView>(R.id.token_prefix)
+            val value = activity.findViewById<TextView>(R.id.token_value)
+            assertEquals("Authorization: Bearer", prefix.text.toString())
+            assertEquals(FAKE_TOKEN, value.text.toString())
+            assertFalse(prefix.text.toString().contains("\u200B"))
+            assertFalse(value.text.toString().contains("\u200B"))
+            assertFalse(value.text.toString().contains('\n'))
+            assertNull(value.transformationMethod)
+            assertFalse(prefix.isTextSelectable)
+            assertTrue(value.isTextSelectable)
+            val copied = selectAll(value)
+            assertEquals(FAKE_TOKEN, copied)
             assertEquals("Hide API token", activity.findViewById<TextView>(R.id.token_show).text.toString())
             assertEquals(View.GONE, activity.findViewById<View>(R.id.token_replaced).visibility)
         }
         idle()
         saveFrame("token")
         hold("token")
+        scenario.onActivity { activity ->
+            activity.findViewById<View>(R.id.token_show).performClick()
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.token_block).visibility)
+            assertEquals("Show API token", activity.findViewById<TextView>(R.id.token_show).text.toString())
+            activity.findViewById<View>(R.id.token_replace).performClick()
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.token_block).visibility)
+            val note = activity.findViewById<TextView>(R.id.token_replaced)
+            assertEquals(View.VISIBLE, note.visibility)
+            assertEquals(
+                "Token replaced. The old token is dead. Show it to copy the new value.",
+                note.text.toString(),
+            )
+        }
         scenario.close()
     }
 
@@ -168,6 +225,34 @@ class SettingsScreenshotTest {
         assertTrue(file.exists() && file.length() > 1000)
         hold("scrolled")
         scenario.close()
+    }
+
+    private fun selectAll(value: TextView): String {
+        val text = value.text
+        check(text is Spannable) { "token line is not a spannable" }
+        Selection.selectAll(text)
+        val start = Selection.getSelectionStart(text)
+        val end = Selection.getSelectionEnd(text)
+        check(start == 0 && end == text.length) { "select all covered $start..$end of ${text.length}" }
+        val copied = text.subSequence(start, end).toString()
+        Selection.removeSelection(text)
+        return copied
+    }
+
+    private fun scrollSaveIntoView(scenario: ActivityScenario<MainActivity>) {
+        val latch = CountDownLatch(1)
+        scenario.onActivity { activity ->
+            val scroll = activity.findViewById<ScrollView>(R.id.page)
+            val save = activity.findViewById<View>(R.id.save_button)
+            scroll.post {
+                val viewport = scroll.height - scroll.paddingTop - scroll.paddingBottom
+                val y = (save.top - (viewport - save.height) / 2).coerceAtLeast(0)
+                scroll.scrollTo(0, y)
+                latch.countDown()
+            }
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        idle()
     }
 
     private fun scrollTokenIntoView(scenario: ActivityScenario<MainActivity>) {
