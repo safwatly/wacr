@@ -10,9 +10,11 @@ are skipped.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import shlex
 import subprocess
-from typing import Iterable
 
 from .config import CFG
 
@@ -134,9 +136,63 @@ def read_chats() -> list[dict]:
     return parse(read_raw())
 
 
-def wacdp_chats(chats: Iterable[dict]) -> list[dict]:
-    """Shape used in the wacdp webhook payload: who / preview / unread / muted."""
-    return [
-        {"who": c["who"], "preview": c.get("preview", ""), "unread": c.get("unread", 0), "muted": False}
-        for c in chats
+def notification_id(chat: dict) -> str:
+    """Content id for one captured conversation snapshot.
+
+    The dumpsys key and the unread count are not part of the id. Another message is.
+    """
+    msgs = chat.get("messages") or []
+    if not msgs:
+        canon_msgs = [
+            {
+                "sender": "",
+                "text": "" if chat.get("preview") is None else str(chat.get("preview")),
+                "time": int(chat.get("last_time") or 0),
+            }
+        ]
+    else:
+        canon_msgs = [
+            {
+                "sender": "" if m.get("sender") is None else str(m.get("sender")),
+                "text": "" if m.get("text") is None else str(m.get("text")),
+                "time": int(m.get("time") or 0),
+            }
+            for m in msgs
+        ]
+    body = {
+        "group": bool(chat.get("group", False)),
+        "who": "" if chat.get("who") is None else str(chat.get("who")),
+        "messages": canon_msgs,
+    }
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# Two minutes, not a day. A long snooze parks later updates of the same key off the
+# active list, and `cmd notification snoozed` prints keys only, so those messages
+# would never be read. The 24h limit is the webhook give-up, not this snooze.
+SNOOZE_FOR_MS = 120_000
+
+
+def dismiss_shade(key: str, *, run=None) -> bool:
+    """Snooze one shade key. The only phone side effect of the receive watcher.
+
+    One remote command string is the single argument of `adb shell`, and the key
+    goes through `shlex.quote`. `adb shell` joins extra argv with spaces and does
+    not escape them, so a bare key containing `|` would be a pipeline on the device.
+    True only when the command exits 0. A timeout or any other error is False.
+    """
+    remote = "cmd notification snooze --for " + str(SNOOZE_FOR_MS) + " " + shlex.quote(key)
+    argv = [
+        CFG["adb_bin"],
+        "-s",
+        CFG["adb_serial"],
+        "shell",
+        remote,
     ]
+    runner = subprocess.run if run is None else run
+    try:
+        result = runner(argv, capture_output=True, timeout=60, shell=False)
+    except Exception:
+        return False
+    return getattr(result, "returncode", 1) == 0
