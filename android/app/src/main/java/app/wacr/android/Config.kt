@@ -3,6 +3,7 @@ package app.wacr.android
 import android.content.Context
 import android.content.SharedPreferences
 import app.wacr.core.BindHosts
+import app.wacr.core.RelayUrl
 import app.wacr.core.WA_PKGS
 import java.security.SecureRandom
 
@@ -20,6 +21,10 @@ class Config(ctx: Context) {
     var webhookKey: String
         get() = p.getString("webhook_key", "") ?: ""
         set(v) = p.edit().putString("webhook_key", v.trim()).apply()
+    /** Empty means the phone does not dial out. No environment override. */
+    var relayUrl: String
+        get() = p.getString("relay_url", "") ?: ""
+        set(v) = p.edit().putString("relay_url", RelayUrl.normalize(v)).apply()
     /** 127.0.0.1 by default: only apps on the phone can reach the API until you choose an interface. */
     var bindHost: String
         get() = BindHosts.normalize(p.getString("bind_host", "127.0.0.1"))
