@@ -2,6 +2,8 @@
 
 **wacr: WhatsApp Android Control Relay. It controls the real WhatsApp app on your own Android phone over adb and relays messages both ways, so no WhatsApp Web session is needed.**
 
+The on-phone app runs on the device and is set up from `android/README.md`. The adb CLI in this folder is the other way in: a computer drives that same WhatsApp app over adb.
+
 Drive the **real WhatsApp Android app** on a rooted phone over `adb` (uiautomator + intents).
 No WhatsApp Web, no CDP, no linked-device session. CLI names and JSON output mirror a WhatsApp Web / CDP
 helper set called `wacdp` where the phone can do the same job, so callers can switch transport without
@@ -29,14 +31,29 @@ changing their code.
 
 ## Setup
 
-```bash
-git clone https://github.com/<owner>/wacr && cd wacr   # python3 + adb + curl required, no pip deps
-cp config.json.example config.json                # edit: adb_serial (hub_health_url, webhook optional)
-# or keep it out of the checkout: ~/.config/wacr/config.json
-adb connect <adb_serial>                          # phone must be reachable and `su` available (reads WA prefs)
-bash gate.sh && echo idle                    # exit 0 only when idle
-python3 -m unittest discover -s tests             # offline parser tests, no phone needed
-```
+You need python3, adb, and curl. There are no pip packages.
+
+1. Copy the example config.
+
+   ```bash
+   cp config.json.example config.json
+   ```
+
+   To keep the file out of the checkout, copy it to `~/.config/wacr/config.json` instead.
+
+2. Set `adb_serial` in that file to the phone's `host:port` or USB serial. The phone has to be reachable, with `su` available so the gate can read WhatsApp prefs. `WACR_ADB` overrides the file.
+
+3. Run the idle gate. Exit 0 means the phone is idle.
+
+   ```bash
+   bash gate.sh && echo idle
+   ```
+
+4. Run the unit tests. They stay offline and do not need a phone.
+
+   ```bash
+   python3 -m unittest discover -s tests
+   ```
 
 Config keys (env overrides: `WACR_ADB`, `WACR_HUB_HEALTH`, `WACR_GATE`, `WACR_WEBHOOK_KEY`, `WACR_CONFIG`):
 
