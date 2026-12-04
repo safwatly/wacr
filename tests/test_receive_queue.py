@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -74,7 +75,9 @@ class IdAndShade(unittest.TestCase):
         self.assertNotEqual(notifications.notification_id(added), ALICE_ID)
 
     def test_dismiss_shade_argv(self):
-        key = "0|com.whatsapp|9|TAGAAAA=|10359"
+        key = "0|com.whatsapp|9|O'Brien|10359"
+        self.assertIn("|", key)
+        self.assertIn("'", key)
         seen = []
 
         def run_ok(argv, **kwargs):
@@ -83,6 +86,8 @@ class IdAndShade(unittest.TestCase):
 
         self.assertTrue(notifications.dismiss_shade(key, run=run_ok))
         argv, kwargs = seen[0]
+        quoted = shlex.quote(key)
+        self.assertEqual(quoted, "'0|com.whatsapp|9|O'\"'\"'Brien|10359'")
         self.assertEqual(
             argv,
             [
@@ -90,16 +95,10 @@ class IdAndShade(unittest.TestCase):
                 "-s",
                 CFG["adb_serial"],
                 "shell",
-                "cmd",
-                "notification",
-                "snooze",
-                "--for",
-                "120000",
-                key,
+                "cmd notification snooze --for 120000 " + quoted,
             ],
         )
-        self.assertEqual(argv[-1], key)
-        self.assertNotIn(" ", argv[-1].replace("|", ""))  # key is one element; pipes are not split
+        self.assertEqual(len(argv), 5)
         self.assertFalse(kwargs.get("shell", False))
         self.assertEqual(kwargs.get("timeout"), 60)
         self.assertEqual(notifications.SNOOZE_FOR_MS, 120000)
@@ -763,6 +762,30 @@ class DaemonWiring(unittest.TestCase):
         self.assertEqual(len(queue["records"]), 1)
         self.assertEqual(queue["records"][0]["delivery"], "seeded")
         self.assertEqual(queue["records"][0]["dismiss"], "skip")
+
+    def test_seed_read_failure_does_not_post_or_deliver(self):
+        chat = sample_chat()
+        rec = make_record(chat, time.time())
+        save_queue(daemon.QUEUE, {"migrated_seen": True, "records": [rec]})
+        before = daemon.QUEUE.read_text(encoding="utf-8")
+        daemon.hub_busy = lambda: False
+
+        def read_fail():
+            raise RuntimeError("dumpsys down")
+
+        daemon.notifications.read_chats = read_fail
+        daemon.notifications.dismiss_shade = lambda key: (_ for _ in ()).throw(AssertionError("snooze"))
+        daemon.webhook.post = lambda *a, **k: (_ for _ in ()).throw(AssertionError("post"))
+        daemon.webhook.deliver = lambda *a, **k: (_ for _ in ()).throw(AssertionError("deliver"))
+        state = {"seen": {"keep": "me"}}
+        got = daemon.tick(state, False, True)
+        self.assertIs(got, state)
+        self.assertNotIn("last_wedge_post", got)
+        self.assertEqual(got["seen"], {"keep": "me"})
+        self.assertEqual(daemon.QUEUE.read_text(encoding="utf-8"), before)
+        log_text = daemon.LOG.read_text(encoding="utf-8")
+        self.assertIn("notification read error", log_text)
+        self.assertIn("dumpsys down", log_text)
 
     def test_bad_queue_skips_the_tick(self):
         daemon.QUEUE.write_text("{", encoding="utf-8")

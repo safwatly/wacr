@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 from typing import Iterable
 
@@ -185,20 +186,18 @@ SNOOZE_FOR_MS = 120_000
 def dismiss_shade(key: str, *, run=None) -> bool:
     """Snooze one shade key. The only phone side effect of the receive watcher.
 
-    `key` is the final argv element, pipes included, with no added quotes.
+    One remote command string is the single argument of `adb shell`, and the key
+    goes through `shlex.quote`. `adb shell` joins extra argv with spaces and does
+    not escape them, so a bare key containing `|` would be a pipeline on the device.
     True only when the command exits 0. A timeout or any other error is False.
     """
+    remote = "cmd notification snooze --for " + str(SNOOZE_FOR_MS) + " " + shlex.quote(key)
     argv = [
         CFG["adb_bin"],
         "-s",
         CFG["adb_serial"],
         "shell",
-        "cmd",
-        "notification",
-        "snooze",
-        "--for",
-        str(SNOOZE_FOR_MS),
-        key,
+        remote,
     ]
     runner = subprocess.run if run is None else run
     try:

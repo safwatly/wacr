@@ -195,6 +195,8 @@ def tick(state: dict, dry_run: bool, seed: bool) -> dict:
 
     A queue file that cannot be read skips the tick: no shade read, no snooze, no rewrite.
     Hub busy and a failed shade read still post a copy that was already saved.
+    `--seed` does not: a shade that cannot be read is logged and the tick returns
+    without a wedge, a POST, or a snooze.
     """
     try:
         queue = watcher_queue.load_queue(QUEUE)
@@ -212,6 +214,8 @@ def tick(state: dict, dry_run: bool, seed: bool) -> dict:
         chats = notifications.read_chats()
     except Exception as e:
         log(f"notification read error: {e}")
+        if seed:
+            return state
         _wedge(state, dry_run, e)
         _apply(queue, state, None, now, dry_run=dry_run, seed=seed, deny=deny, migrate=False)
         return state
