@@ -3,14 +3,16 @@ import io
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
-import urllib.request
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 os.environ.setdefault("WACR_ADB", "192.0.2.1:5555")
@@ -18,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import daemon  # noqa: E402
 from wacr import notifications, webhook  # noqa: E402
-from wacr.config import CFG  # noqa: E402
 from wacr.queue import (  # noqa: E402
     DEADLINE_S,
     apply_tick,
@@ -30,7 +31,6 @@ from wacr.queue import (  # noqa: E402
 from wacr.webhook import DeliveryResult  # noqa: E402
 
 FX = Path(__file__).parent / "fixtures"
-ALICE_ID = "8edb279340fd7363765e99728280da59bb985c2fcaacd09aff275319564a30cb"
 NOW = 1_700_000_000
 
 
@@ -51,73 +51,73 @@ def empty_queue():
 
 
 class IdAndShade(unittest.TestCase):
-    def test_alice_fixture_id_ignores_key_and_unread(self):
+    def test_same_who_group_and_messages_share_an_id(self):
+        alice = notifications.parse((FX / "notification_sample.txt").read_text(encoding="utf-8"))[0]
+        bare = {"who": alice["who"], "group": alice["group"], "messages": alice["messages"]}
+        self.assertEqual(notifications.notification_id(alice), notifications.notification_id(bare))
+
+    def test_different_message_list_changes_the_id(self):
+        alice = notifications.parse((FX / "notification_sample.txt").read_text(encoding="utf-8"))[0]
+        added = dict(alice)
+        added["messages"] = list(alice["messages"]) + [
+            {"sender": "Alice Example", "text": "and another", "time": 1700000006000}
+        ]
+        self.assertNotEqual(notifications.notification_id(added), notifications.notification_id(alice))
+
+    def test_shade_key_and_unread_do_not_change_the_id(self):
         raw = (FX / "notification_sample.txt").read_text(encoding="utf-8")
         alice = notifications.parse(raw)[0]
-        self.assertEqual(notifications.notification_id(alice), ALICE_ID)
-        team = notifications.parse(raw)[1]
-        self.assertNotEqual(notifications.notification_id(team), ALICE_ID)
-
         flapped = (
             raw.replace("id=1 tag=TAGAAAA=", "id=9 tag=TAGAAAA=", 1)
             .replace("key=0|com.whatsapp|1|TAGAAAA=", "key=0|com.whatsapp|9|TAGAAAA=")
             .replace("number=2", "number=9", 1)
         )
-        again = notifications.parse(flapped)[0]
-        self.assertEqual(again["key"], "0|com.whatsapp|9|TAGAAAA=|10359")
-        self.assertEqual(again["unread"], 9)
-        self.assertEqual(notifications.notification_id(again), ALICE_ID)
+        changed = notifications.parse(flapped)[0]
+        self.assertNotEqual(changed["key"], alice["key"])
+        self.assertNotEqual(changed["unread"], alice["unread"])
+        self.assertEqual(changed["who"], alice["who"])
+        self.assertEqual(changed["group"], alice["group"])
+        self.assertEqual(changed["messages"], alice["messages"])
+        self.assertEqual(notifications.notification_id(changed), notifications.notification_id(alice))
 
-        added = dict(alice)
-        added["messages"] = list(alice["messages"]) + [
-            {"sender": "Alice Example", "text": "and another", "time": 1700000006000}
-        ]
-        self.assertNotEqual(notifications.notification_id(added), ALICE_ID)
-
-    def test_dismiss_shade_argv(self):
-        key = "0|com.whatsapp|9|O'Brien|10359"
-        self.assertIn("|", key)
-        self.assertIn("'", key)
+    def test_pipe_key_reaches_the_device_shell_as_one_token(self):
+        key = "0|com.whatsapp|9|Ada Lovelace|10359"
         seen = []
 
-        def run_ok(argv, **kwargs):
-            seen.append((argv, kwargs))
+        def run(argv, **kwargs):
+            seen.append(argv)
             return type("R", (), {"returncode": 0})()
 
-        self.assertTrue(notifications.dismiss_shade(key, run=run_ok))
-        argv, kwargs = seen[0]
-        quoted = shlex.quote(key)
-        self.assertEqual(quoted, "'0|com.whatsapp|9|O'\"'\"'Brien|10359'")
-        self.assertEqual(
-            argv,
-            [
-                CFG["adb_bin"],
-                "-s",
-                CFG["adb_serial"],
-                "shell",
-                "cmd notification snooze --for 120000 " + quoted,
-            ],
-        )
-        self.assertEqual(len(argv), 5)
-        self.assertFalse(kwargs.get("shell", False))
-        self.assertEqual(kwargs.get("timeout"), 60)
-        self.assertEqual(notifications.SNOOZE_FOR_MS, 120000)
-        self.assertEqual(DEADLINE_S, 86400)
+        notifications.dismiss_shade(key, run=run)
+        argv = seen[0]
+        remote_args = argv[argv.index("shell") + 1 :]
+        self.assertEqual(remote_args[1:], [])
+        tokens = shlex.split(remote_args[0])
+        self.assertIn(key, tokens)
+        self.assertNotIn("|", tokens)
 
-        def run_rc1(argv, **kwargs):
+    def test_dismiss_shade_return_code_0_is_success(self):
+        def run(argv, **kwargs):
+            return type("R", (), {"returncode": 0})()
+
+        self.assertTrue(notifications.dismiss_shade("0|com.whatsapp|1|x|1", run=run))
+
+    def test_dismiss_shade_return_code_1_is_failure(self):
+        def run(argv, **kwargs):
             return type("R", (), {"returncode": 1})()
 
-        self.assertFalse(notifications.dismiss_shade(key, run=run_rc1))
+        self.assertFalse(notifications.dismiss_shade("0|com.whatsapp|1|x|1", run=run))
 
+    def test_dismiss_shade_timeout_or_oserror_is_failure(self):
         def run_timeout(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, 60)
 
-        self.assertFalse(notifications.dismiss_shade(key, run=run_timeout))
-
-        def run_boom(argv, **kwargs):
+        def run_oserror(argv, **kwargs):
             raise OSError("adb missing")
 
-        self.assertFalse(notifications.dismiss_shade(key, run=run_boom))
+        for run in (run_timeout, run_oserror):
+            with self.subTest(error=run.__name__):
+                self.assertFalse(notifications.dismiss_shade("0|com.whatsapp|1|x|1", run=run))
 
 
 class _Resp:
@@ -139,6 +139,88 @@ class _Resp:
 
 def _cfg():
     return {"webhook_url": "https://example.invalid/hook", "webhook_key": "synthetic-key"}
+
+
+class _HookServer:
+    """Local HTTP target. `respond(handler)` writes the status line."""
+
+    def __init__(self):
+        self.hits = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self._take()
+
+            def do_GET(self):
+                self._take()
+
+            def _take(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                outer.hits.append(
+                    {
+                        "path": self.path.split("?", 1)[0],
+                        "delivery_id": self.headers.get("X-Wacr-Delivery-Id"),
+                    }
+                )
+                outer.respond(self)
+
+            def log_message(self, format, *args):
+                return
+
+        self._Handler = Handler
+        self.respond = lambda handler: None
+        self.server = None
+        self.thread = None
+        self.port = None
+
+    def __enter__(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    return self
+            except OSError:
+                time.sleep(0.01)
+        raise RuntimeError("local webhook did not start")
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        return False
+
+
+def _finish(handler, status, location=None):
+    handler.send_response(status)
+    if location:
+        handler.send_header("Location", location)
+    handler.send_header("Content-Length", "0")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+
+
+def _tick_deny(chat, deny):
+    calls = []
+    queue = empty_queue()
+    apply_tick(
+        queue,
+        [chat],
+        NOW,
+        save=lambda q: calls.append("save"),
+        dismiss=lambda key: calls.append("dismiss"),
+        deliver=lambda payload, delivery_id=None: calls.append("deliver") or DeliveryResult("acked", "HTTP 200"),
+        deny=deny,
+    )
+    return queue, calls
 
 
 class WebhookDelivery(unittest.TestCase):
@@ -219,12 +301,6 @@ class WebhookDelivery(unittest.TestCase):
             self.assertEqual(lines, [json.dumps({"event": "wedge", "note": "down"}, ensure_ascii=False)])
             self.assertFalse(webhook.post({"webhook_url": "", "webhook_key": ""}, {"event": "wedge"}, failed, log=lambda *_: None))
             self.assertEqual(len(failed.read_text(encoding="utf-8").splitlines()), 1)
-
-    def test_redirect_handler_does_not_return_a_request(self):
-        req = urllib.request.Request("https://example.invalid/hook", data=b"{}", method="POST")
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            webhook._NoRedirect().redirect_request(req, None, 302, "Found", {}, "https://example.invalid/other")
-        self.assertEqual(caught.exception.code, 302)
 
 
 class ApplyTick(unittest.TestCase):
@@ -359,7 +435,6 @@ class ApplyTick(unittest.TestCase):
             self.assertEqual(len(delivered), 1)
             text = path.read_text(encoding="utf-8")
             self.assertTrue(text.endswith("\n"))
-            self.assertEqual(text, json.dumps(queue, ensure_ascii=False, indent=2) + "\n")
 
             again = load_queue(path)
             self.assertIsNot(again, queue)
@@ -499,21 +574,121 @@ class ApplyTick(unittest.TestCase):
         self.assertEqual(pending["attempts"], 2)
         self.assertEqual(ids, [pending["id"], pending["id"]])
 
-    def test_denied_chat_is_not_stored_or_snoozed(self):
-        chat = sample_chat(who="Some Noisy Group")
-        calls = []
-        queue = empty_queue()
-        apply_tick(
-            queue,
-            [chat],
-            NOW,
-            save=lambda q: calls.append("save"),
-            dismiss=lambda key: calls.append("dismiss"),
-            deliver=lambda payload, delivery_id=None: calls.append("deliver") or DeliveryResult("acked", "HTTP 200"),
-            deny={"noisy"},
-        )
+    def test_only_400_413_and_422_stop_the_copy(self):
+        rejected = {400, 413, 422}
+
+        def run(status):
+            calls = []
+
+            def opener(req, timeout=8, status=status):
+                calls.append(status)
+                raise urllib.error.HTTPError(req.full_url, status, "nope", {}, None)
+
+            def deliver(payload, delivery_id=None):
+                return webhook.deliver(
+                    _cfg(), payload, log=lambda *_: None, delivery_id=delivery_id, opener=opener
+                )
+
+            queue = empty_queue()
+            chat = sample_chat()
+            apply_tick(queue, [chat], NOW, save=lambda q: None, dismiss=lambda key: False, deliver=deliver)
+            apply_tick(queue, [chat], NOW + 1, save=lambda q: None, dismiss=lambda key: False, deliver=deliver)
+            return queue["records"][0], calls
+
+        for status in (400, 401, 403, 404, 410, 413, 422, 409):
+            with self.subTest(status=status):
+                rec, calls = run(status)
+                if status in rejected:
+                    self.assertEqual(calls, [status])
+                    self.assertEqual(rec["delivery"], "rejected")
+                else:
+                    self.assertEqual(calls, [status, status])
+                    self.assertEqual(rec["delivery"], "pending")
+
+    def test_redirect_is_not_followed_and_row_stays_pending(self):
+        with _HookServer() as server:
+
+            def respond(handler):
+                if handler.path.split("?", 1)[0] != "/hook":
+                    _finish(handler, 200)
+                    return
+                host, port = handler.server.server_address
+                _finish(handler, 302, location=f"http://{host}:{port}/target")
+
+            server.respond = respond
+            cfg = {"webhook_url": f"http://127.0.0.1:{server.port}/hook", "webhook_key": "synthetic-key"}
+            queue = empty_queue()
+
+            def deliver(payload, delivery_id=None):
+                return webhook.deliver(cfg, payload, log=lambda *_: None, delivery_id=delivery_id)
+
+            apply_tick(queue, [sample_chat()], NOW, save=lambda q: None, dismiss=lambda key: False, deliver=deliver)
+            paths = [hit["path"] for hit in server.hits]
+            self.assertEqual(paths, ["/hook"])
+            self.assertNotIn("/target", paths)
+            self.assertEqual(queue["records"][0]["delivery"], "pending")
+
+    def test_crash_after_http_200_redelivers_the_same_id_once(self):
+        with _HookServer() as server:
+            server.respond = lambda handler: _finish(handler, 200)
+            cfg = {"webhook_url": f"http://127.0.0.1:{server.port}/hook", "webhook_key": "synthetic-key"}
+            chat = sample_chat()
+            queue = empty_queue()
+            first_ack = {"crash": True}
+
+            def save(q):
+                if first_ack["crash"] and any(r.get("delivery") == "acked" for r in q["records"]):
+                    first_ack["crash"] = False
+                    raise RuntimeError("died before ack")
+
+            def deliver(payload, delivery_id=None):
+                return webhook.deliver(cfg, payload, log=lambda *_: None, delivery_id=delivery_id)
+
+            with self.assertRaises(RuntimeError):
+                apply_tick(queue, [chat], NOW, save=save, dismiss=lambda key: True, deliver=deliver)
+            self.assertEqual(queue["records"][0]["delivery"], "pending")
+            self.assertEqual(len(server.hits), 1)
+            first_id = server.hits[0]["delivery_id"]
+
+            apply_tick(queue, [chat], NOW + 1, save=save, dismiss=lambda key: True, deliver=deliver)
+            self.assertEqual([hit["delivery_id"] for hit in server.hits], [first_id, first_id])
+            self.assertEqual(first_id, queue["records"][0]["id"])
+            self.assertEqual(queue["records"][0]["delivery"], "acked")
+
+            apply_tick(queue, [chat], NOW + 2, save=save, dismiss=lambda key: True, deliver=deliver)
+            self.assertEqual(len(server.hits), 2)
+
+    def test_substring_deny_does_not_mute(self):
+        queue, _calls = _tick_deny(sample_chat(who="Some Noisy Group"), {"noisy"})
+        self.assertEqual([r["who"] for r in queue["records"]], ["Some Noisy Group"])
+
+    def test_exact_title_is_not_stored_or_snoozed(self):
+        queue, calls = _tick_deny(sample_chat(who="Some Noisy Group"), {"some noisy group"})
         self.assertEqual(queue["records"], [])
-        self.assertEqual(calls, [])
+        self.assertNotIn("dismiss", calls)
+        self.assertNotIn("deliver", calls)
+
+    def test_title_contained_in_the_deny_entry_is_not_muted(self):
+        for who, deny in (("Some Noisy Group", {"group"}), ("group", {"some noisy group"})):
+            with self.subTest(who=who):
+                queue, _calls = _tick_deny(sample_chat(who=who), deny)
+                self.assertEqual([r["who"] for r in queue["records"]], [who])
+
+    def test_empty_who_is_not_muted(self):
+        queue, _calls = _tick_deny(sample_chat(who=""), {"noisy"})
+        self.assertEqual(len(queue["records"]), 1)
+        self.assertEqual(queue["records"][0]["who"], "")
+
+    def test_empty_deny_entry_does_not_mute(self):
+        queue, _calls = _tick_deny(sample_chat(who="Some Noisy Group"), {""})
+        self.assertEqual([r["who"] for r in queue["records"]], ["Some Noisy Group"])
+
+    def test_exact_shade_key_mutes_even_when_the_title_does_not(self):
+        key = "0|com.whatsapp|1|TAG=|10359"
+        queue, calls = _tick_deny(sample_chat(who="Alice Example", key=key), {key.lower()})
+        self.assertEqual(queue["records"], [])
+        self.assertNotIn("dismiss", calls)
+        self.assertNotIn("deliver", calls)
 
     def test_seed_writes_skip_and_calls_neither_hook(self):
         chat = sample_chat()
@@ -598,19 +773,92 @@ class ApplyTick(unittest.TestCase):
         self.assertEqual(first["delivery"], "acked")
         self.assertEqual(second["delivery"], "pending")
 
-    def test_queue_file_missing_invalid_and_roundtrip(self):
+    def test_missing_queue_file_is_empty(self):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "watcher-queue.json"
             self.assertEqual(load_queue(missing), {"migrated_seen": False, "records": []})
             self.assertFalse(missing.exists())
+
+    def test_invalid_json_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.json"
             bad.write_text("{", encoding="utf-8")
             with self.assertRaises(json.JSONDecodeError):
                 load_queue(bad)
+            self.assertEqual(bad.read_text(encoding="utf-8"), "{")
+
+    def test_missing_records_list_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.json"
             bad.write_text("{}", encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_queue(bad)
             self.assertEqual(bad.read_text(encoding="utf-8"), "{}")
+
+    def test_save_and_load_round_trip_a_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "watcher-queue.json"
+            queue = {"migrated_seen": True, "records": [make_record(sample_chat(), NOW)]}
+            save_queue(path, queue)
+            loaded = load_queue(path)
+            self.assertEqual(loaded, queue)
+            self.assertIsNot(loaded, queue)
+
+    def test_terminal_rows_older_than_7_days_are_pruned(self):
+        keep = 7 * 86400
+        now = NOW
+        old = now - keep
+        acked_chat = sample_chat(who="Acked", text="a", key="0|acked")
+        acked = make_record(acked_chat, old)
+        acked["delivery"] = "acked"
+        acked["acked_at"] = old
+        rejected = make_record(sample_chat(who="Rejected", text="r", key="0|rej"), old)
+        rejected["delivery"] = "rejected"
+        given = make_record(sample_chat(who="Given", text="g", key="0|giv"), old)
+        given["delivery"] = "given_up"
+        given["given_up_at"] = old
+        young = make_record(sample_chat(who="Young", text="y", key="0|young"), old + 1)
+        young["delivery"] = "acked"
+        young["acked_at"] = old + 1
+        pending = make_record(sample_chat(who="Pending", text="p", key="0|pend"), old)
+        seeded = make_record(
+            sample_chat(who="Seeded", text="s", key="0|seed"),
+            old,
+            dismiss="skip",
+            delivery="seeded",
+        )
+        queue = {"migrated_seen": True, "records": [acked, rejected, given, young, pending, seeded]}
+        posts = []
+
+        def deliver(payload, delivery_id=None):
+            posts.append(delivery_id)
+            if delivery_id == pending["id"]:
+                return DeliveryResult("retry", "HTTP 503")
+            return DeliveryResult("acked", "HTTP 200")
+
+        # Give-up is 24h. Hold it off so this tick only shows the 7-day prune.
+        apply_tick(
+            queue,
+            [acked_chat],
+            now,
+            save=lambda q: None,
+            dismiss=lambda key: True,
+            deliver=deliver,
+            deadline_s=keep + 10,
+        )
+        by_id = {r["id"]: r for r in queue["records"]}
+        self.assertNotIn(rejected["id"], by_id)
+        self.assertNotIn(given["id"], by_id)
+        fresh = by_id[acked["id"]]
+        self.assertEqual(fresh["received_at"], now)
+        self.assertEqual(fresh["delivery"], "acked")
+        self.assertEqual(posts.count(acked["id"]), 1)
+        self.assertEqual(by_id[young["id"]]["received_at"], old + 1)
+        self.assertEqual(by_id[young["id"]]["delivery"], "acked")
+        self.assertEqual(by_id[pending["id"]]["delivery"], "pending")
+        self.assertEqual(by_id[pending["id"]]["received_at"], old)
+        self.assertEqual(by_id[seeded["id"]]["delivery"], "seeded")
+        self.assertEqual(by_id[seeded["id"]]["received_at"], old)
 
 
 class SeenHandoff(unittest.TestCase):

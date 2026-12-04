@@ -2,7 +2,8 @@
 
 The shade is not the record. A key disappearing does not drop the copy, and a
 restart must not deliver the same copy twice. Webhook give-up is `DEADLINE_S`
-after `received_at`. Hiding the shade is a separate, short snooze.
+after `received_at`. Terminal rows older than `TERMINAL_KEEP_S` are removed.
+Hiding the shade is a separate, short snooze.
 """
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ from .notifications import notification_id
 
 # Webhook give-up, measured from received_at. Not the shade snooze.
 DEADLINE_S = 86400
+# Drop acked, rejected, and given_up rows this long after received_at.
+TERMINAL_KEEP_S = 7 * 86400
 
 _DELIVERY_KEYS = ("delivery", "attempts", "last_attempt_at", "last_error", "acked_at", "given_up_at")
 
@@ -25,15 +28,25 @@ def legacy_fingerprint(chat: dict) -> str:
     return f"{chat['who']}|{chat.get('unread', 0)}|{chat.get('preview', '')[:80]}|{chat.get('last_time', 0)}"
 
 
-def is_denied(who: str, deny: set[str] | None) -> bool:
+def is_denied(who: str, deny: set[str] | None, key: str = "") -> bool:
+    """Exact, case-insensitive match of the whole title or the whole shade key.
+
+    Substrings do not match. An empty title, an empty key, and an empty
+    denylist entry do not match.
+    """
     if not deny:
         return False
-    w = str(who or "").lower()
+    title = "" if who is None else str(who).lower()
+    shade = "" if key is None else str(key).lower()
     for raw in deny:
         if not raw:
             continue
-        d = str(raw).lower()
-        if d in w or w in d:
+        entry = str(raw).lower()
+        if not entry:
+            continue
+        if title and entry == title:
+            return True
+        if shade and entry == shade:
             return True
     return False
 
@@ -140,6 +153,30 @@ def _restore(rec: dict, snap: dict) -> None:
     rec.update(snap)
 
 
+def _prune_terminal_rows(queue: dict, now: float, keep_s: float) -> bool:
+    """Drop acked, rejected, and given_up rows at least `keep_s` after received_at.
+
+    Pending and seeded rows stay. A shade entry that comes back after this is a new row.
+    """
+    records = queue.get("records") or []
+    cutoff = now - keep_s
+    kept = []
+    removed = False
+    for rec in records:
+        received = rec.get("received_at")
+        if (
+            rec.get("delivery") in ("acked", "rejected", "given_up")
+            and isinstance(received, (int, float))
+            and received <= cutoff
+        ):
+            removed = True
+            continue
+        kept.append(rec)
+    if removed:
+        queue["records"] = kept
+    return removed
+
+
 def _save_or_rollback(queue: dict, prior_records: list, save) -> None:
     try:
         save(queue)
@@ -161,7 +198,7 @@ def migrate_seen(queue: dict, state: dict, chats: list, now: float, *, deny: set
     if seen and not records:
         have = {rec.get("id") for rec in records}
         for chat in chats:
-            if is_denied(chat.get("who", ""), deny):
+            if is_denied(chat.get("who", ""), deny, chat.get("key") or ""):
                 continue
             if seen.get(chat.get("key")) != legacy_fingerprint(chat):
                 continue
@@ -191,16 +228,20 @@ def apply_tick(
     `chats is None` means this tick has no shade sample. That is not an empty shade:
     nothing is inserted, and dismiss is left untouched. `save` is called before any
     snooze or POST. If that save raises, neither hook runs.
+
+    Terminal rows at least `TERMINAL_KEEP_S` old are dropped before ingest, so a
+    shade entry that returns in this tick is saved and posted as a new row.
     """
     records = queue.setdefault("records", [])
     prior_records = copy.deepcopy(records)
+    changed = _prune_terminal_rows(queue, now, TERMINAL_KEEP_S)
+    records = queue["records"]
     index = _by_id(records)
-    changed = False
     inserted: list[dict] = []
 
     if chats is not None:
         for chat in chats:
-            if is_denied(chat.get("who", ""), deny):
+            if is_denied(chat.get("who", ""), deny, chat.get("key") or ""):
                 continue
             nid = notification_id(chat)
             rec = index.get(nid)

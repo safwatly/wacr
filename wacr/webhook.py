@@ -26,12 +26,14 @@ def _default_open(req, timeout):
 
 
 def _outcome_for_status(status: int) -> str:
+    """2xx is acked. Only 400, 413, and 422 are rejected. Everything else is retried.
+
+    401, 403, 404, and 410 are auth or config failures, not a bad copy, so they
+    stay pending until the 24h deadline. Redirects are not followed.
+    """
     if 200 <= status < 300:
         return "acked"
-    # 408 / 429 are 4xx but the body was not accepted; try again.
-    if status in (408, 429) or 300 <= status < 400 or 500 <= status < 600:
-        return "retry"
-    if 400 <= status < 500:
+    if status in (400, 413, 422):
         return "rejected"
     return "retry"
 

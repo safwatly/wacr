@@ -46,7 +46,7 @@ Config keys (env overrides: `WACR_ADB`, `WACR_HUB_HEALTH`, `WACR_GATE`, `WACR_WE
 | `hub_health_url` | optional call-hub `/health`; gate needs `call.busy` false. Empty = only check `mCallState` |
 | `gate_script` | default `./gate.sh` |
 | `webhook_url`, `webhook_key` | receive watcher target. Prefer the key in env `WACR_WEBHOOK_KEY` |
-| `denylist` | chat names the watcher ignores (substring, case-insensitive) |
+| `denylist` | exact chat title or shade key the watcher ignores (case-insensitive) |
 | `watch_interval_s` | watcher poll seconds (20) |
 | `watch_skip_when_busy` | skip watcher ticks during a live call (true) |
 | `min_send_gap_s` | minimum seconds between sends (90) |
@@ -106,8 +106,11 @@ Each unread POST also sends `X-Wacr-Delivery-Id`:
 
 `state/watcher-queue.json` is the copy. A shade entry disappearing does not drop it, and the record
 stays in the file after a successful POST and after give-up. The snooze runs only after that save.
-If the webhook cannot be reached, retries last until 24 hours from receipt; the row is then marked
-`given_up` and left on disk. Hiding is a 2-minute `cmd notification snooze`. A returning entry is
+If the process dies after the webhook returns success and before the ack is written, the next tick
+sends that copy once more with the same `X-Wacr-Delivery-Id`. If the webhook cannot be reached,
+retries last until 24 hours from receipt; the row is then marked `given_up`. Acked, rejected, and
+given-up rows are removed 7 days after receipt, and a repeated snapshot after that prune is a new
+delivery. Hiding is a 2-minute `cmd notification snooze`. A returning entry is
 hidden again. This is not a screen tap and it does not change notification settings. WhatsApp
 notifications stay enabled. While the hub reports a live call the watcher does not read or snooze;
 a copy already saved can still be posted.

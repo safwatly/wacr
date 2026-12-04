@@ -15,7 +15,6 @@ import json
 import re
 import shlex
 import subprocess
-from typing import Iterable
 
 from .config import CFG
 
@@ -135,14 +134,6 @@ def read_raw(timeout: int = 60) -> str:
 
 def read_chats() -> list[dict]:
     return parse(read_raw())
-
-
-def wacdp_chats(chats: Iterable[dict]) -> list[dict]:
-    """Shape used in the wacdp webhook payload: who / preview / unread / muted."""
-    return [
-        {"who": c["who"], "preview": c.get("preview", ""), "unread": c.get("unread", 0), "muted": False}
-        for c in chats
-    ]
 
 
 def notification_id(chat: dict) -> str:
