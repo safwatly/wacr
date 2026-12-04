@@ -1,4 +1,94 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="a11y_description">wacr reads the WhatsApp screen and taps Send only when your own local wacr API asks it to send a message or read the chat list. It ignores every other app and never acts during a call.</string>
+
+    <string name="verdict_ready">Ready</string>
+    <string name="verdict_blocked">Blocked</string>
+    <string name="chip_ready">READY</string>
+    <string name="chip_blocked">BLOCKED</string>
+    <string name="chip_on">ON</string>
+    <string name="chip_off">OFF</string>
+
+    <string name="reason_notification">Notification access is off.</string>
+    <string name="reason_accessibility">Accessibility service is off.</string>
+    <string name="reason_phone">Phone permission is off.</string>
+    <string name="reason_listener">Listener is not connected.</string>
+    <string name="reason_listening">Listening on %1$s:%2$d.</string>
+
+    <string name="fact_call_guard">Call guard</string>
+    <string name="fact_api">API</string>
+    <string name="fact_api_error">API error</string>
+    <string name="fact_queue">Queue</string>
+    <string name="fact_last">Last post</string>
+    <string name="api_value">http://%1$s:%2$d</string>
+    <string name="queue_waiting">%1$d waiting</string>
+    <string name="guard_idle">Idle</string>
+    <string name="guard_phone">Blocked: phone permission is off</string>
+    <string name="guard_unreadable">Blocked: call state unreadable</string>
+    <string name="guard_call">Blocked: call in progress</string>
+    <string name="guard_audio">Blocked: audio call in progress</string>
+    <string name="guard_other">Blocked: %1$s</string>
+    <string name="last_never">No post yet</string>
+    <string name="last_missing">Not posting: URL or key empty</string>
+    <string name="last_scheme">Not posting: URL must be http or https</string>
+    <string name="last_fail">Failed:%1$s</string>
+
+    <string name="action_notification">Allow notification access</string>
+    <string name="action_accessibility">Enable accessibility service</string>
+    <string name="action_phone">Allow phone state</string>
+    <string name="action_save">Save and restart</string>
+    <string name="saved_note">Saved. Relay restarted.</string>
+
+    <string name="section_access">Access</string>
+    <string name="section_forwarding">Forwarding</string>
+    <string name="section_token">API token</string>
+    <string name="advanced_title">Advanced</string>
+    <string name="advanced_summary">%1$s:%2$s · %3$ss gap · %4$s/day · %5$s</string>
+    <string name="sub_api">API</string>
+    <string name="sub_limits">Limits</string>
+    <string name="sub_who">Who</string>
+
+    <string name="row_notification">Notification access</string>
+    <string name="row_listener">Listener</string>
+    <string name="row_accessibility">Accessibility service</string>
+    <string name="row_phone">Phone state</string>
+    <string name="row_battery">Battery</string>
+    <string name="row_app_info">App info</string>
+    <string name="support_notification_on">On.</string>
+    <string name="support_notification_off">Off. Alerts never arrive.</string>
+    <string name="support_listener_on">Connected.</string>
+    <string name="support_listener_off">Not connected.</string>
+    <string name="support_listener_stuck">Access is on. Listener is not connected.</string>
+    <string name="support_a11y_on">Running.</string>
+    <string name="support_a11y_off">Off. Sending needs this service.</string>
+    <string name="support_phone_off">Blocked: phone permission is off.</string>
+    <string name="support_phone_on">Allowed.</string>
+    <string name="support_battery">Don’t optimise this app.</string>
+    <string name="support_app_info">System page for this app.</string>
+
+    <string name="label_webhook_url">Webhook URL</string>
+    <string name="support_webhook_url">Empty means do not post.</string>
+    <string name="label_webhook_key">Webhook key</string>
+    <string name="support_webhook_key">Secret.</string>
+    <string name="label_bind">Bind address</string>
+    <string name="support_bind">127.0.0.1 is this phone only. 0.0.0.0 is all interfaces.</string>
+    <string name="label_port">Port</string>
+    <string name="label_gap">Minimum gap</string>
+    <string name="label_cap">Max sends per day</string>
+    <string name="support_gap">At least 10 seconds.</string>
+    <string name="label_allowed">Allowed numbers</string>
+    <string name="support_allowed">Comma separated. Empty means any.</string>
+    <string name="label_denylist">Ignored chats</string>
+    <string name="support_denylist">Comma separated. The webhook skips these.</string>
+    <string name="label_self">Your number</string>
+    <string name="support_self">Used for the contact “self”.</string>
+    <string name="label_package">WhatsApp package</string>
+    <string name="support_package">com.whatsapp or com.whatsapp.w4b.</string>
+
+    <string name="token_support">Shown only on this screen. Replacing it kills the old token.</string>
+    <string name="show_token">Show API token</string>
+    <string name="hide_token">Hide API token</string>
+    <string name="replace_token">Replace API token</string>
+    <string name="bearer">Authorization: Bearer %1$s</string>
+    <string name="token_replaced">Token replaced. The old token is dead. Show it to copy the new value.</string>
 </resources>

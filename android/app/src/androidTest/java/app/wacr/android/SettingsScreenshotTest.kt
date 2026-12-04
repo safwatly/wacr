@@ -1,0 +1,267 @@
+package app.wacr.android
+
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.wacr.R
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.FixMethodOrder
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Renders MainActivity on a device. The host takes adb screencaps while [hold] waits.
+ * scrolled.png is the lower half drawn from the live view hierarchy, because that
+ * section is taller than one phone viewport.
+ */
+@RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class SettingsScreenshotTest {
+    @After
+    fun clearOverride() {
+        MainActivity.statusOverride = null
+    }
+
+    @Test
+    fun blocked() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scenario.onActivity { activity ->
+            assertEquals("Blocked", activity.findViewById<TextView>(R.id.verdict).text.toString())
+            assertEquals("BLOCKED", activity.findViewById<TextView>(R.id.verdict_chip).text.toString())
+            assertEquals("Notification access is off.", activity.findViewById<TextView>(R.id.reason).text.toString())
+            assertEquals("Blocked: phone permission is off", activity.findViewById<TextView>(R.id.fact_call_guard).text.toString())
+            assertEquals("http://127.0.0.1:8765", activity.findViewById<TextView>(R.id.fact_api).text.toString())
+            assertEquals("0 waiting", activity.findViewById<TextView>(R.id.fact_queue).text.toString())
+            assertEquals("No post yet", activity.findViewById<TextView>(R.id.fact_last).text.toString())
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.fact_api_error_row).visibility)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.header_action).visibility)
+            assertEquals("Allow notification access", activity.findViewById<TextView>(R.id.header_action).text.toString())
+            assertEquals("OFF", activity.findViewById<TextView>(R.id.chip_notification).text.toString())
+            assertEquals("OFF", activity.findViewById<TextView>(R.id.chip_listener).text.toString())
+            assertEquals("OFF", activity.findViewById<TextView>(R.id.chip_accessibility).text.toString())
+            assertEquals("OFF", activity.findViewById<TextView>(R.id.chip_phone).text.toString())
+            assertEquals("Not connected.", activity.findViewById<TextView>(R.id.support_listener).text.toString())
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.advanced_body).visibility)
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.token_block).visibility)
+            assertNoRelay(activity)
+            assertNoHolo(activity)
+        }
+        idle()
+        saveFrame("blocked")
+        hold("blocked")
+        scenario.close()
+    }
+
+    @Test
+    fun ready() {
+        MainActivity.statusOverride = StatusOverride(
+            notificationAccess = true,
+            listenerConnected = true,
+            accessibilityRunning = true,
+            busyReason = null,
+            serverError = null,
+            queueSize = 2,
+            lastWebhookStatus = "HTTP 200",
+        )
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scenario.onActivity { activity ->
+            assertEquals("Ready", activity.findViewById<TextView>(R.id.verdict).text.toString())
+            assertEquals("READY", activity.findViewById<TextView>(R.id.verdict_chip).text.toString())
+            assertEquals("Listening on 127.0.0.1:8765.", activity.findViewById<TextView>(R.id.reason).text.toString())
+            assertEquals("Idle", activity.findViewById<TextView>(R.id.fact_call_guard).text.toString())
+            assertEquals(activity.getColor(R.color.ink), activity.findViewById<TextView>(R.id.fact_call_guard).currentTextColor)
+            assertEquals("2 waiting", activity.findViewById<TextView>(R.id.fact_queue).text.toString())
+            assertEquals(activity.getColor(R.color.ink), activity.findViewById<TextView>(R.id.fact_queue).currentTextColor)
+            assertEquals("HTTP 200", activity.findViewById<TextView>(R.id.fact_last).text.toString())
+            assertEquals(activity.getColor(R.color.ink), activity.findViewById<TextView>(R.id.fact_last).currentTextColor)
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.header_action).visibility)
+            assertEquals("ON", activity.findViewById<TextView>(R.id.chip_notification).text.toString())
+            assertEquals("ON", activity.findViewById<TextView>(R.id.chip_listener).text.toString())
+            assertEquals("ON", activity.findViewById<TextView>(R.id.chip_accessibility).text.toString())
+            assertEquals("ON", activity.findViewById<TextView>(R.id.chip_phone).text.toString())
+            assertEquals("On.", activity.findViewById<TextView>(R.id.support_notification).text.toString())
+            assertEquals("Connected.", activity.findViewById<TextView>(R.id.support_listener).text.toString())
+            assertEquals("Running.", activity.findViewById<TextView>(R.id.support_accessibility).text.toString())
+            assertEquals("Allowed.", activity.findViewById<TextView>(R.id.support_phone).text.toString())
+            assertNoRelay(activity)
+            assertNoHolo(activity)
+        }
+        idle()
+        saveFrame("ready")
+        hold("ready")
+        scenario.close()
+    }
+
+    @Test
+    fun token() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        target.getSharedPreferences("wacr", Context.MODE_PRIVATE)
+            .edit()
+            .putString("api_token", FAKE_TOKEN)
+            .commit()
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scenario.onActivity { activity ->
+            activity.findViewById<View>(R.id.token_show).performClick()
+        }
+        idle()
+        scrollTokenIntoView(scenario)
+        scenario.onActivity { activity ->
+            val block = activity.findViewById<TextView>(R.id.token_block)
+            assertEquals(View.VISIBLE, block.visibility)
+            val raw = block.text.toString()
+            assertTrue(raw.contains("Authorization: Bearer"))
+            assertTrue(raw.contains(FAKE_TOKEN))
+            assertFalse(raw.contains("\u200B"))
+            assertEquals("Hide API token", activity.findViewById<TextView>(R.id.token_show).text.toString())
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.token_replaced).visibility)
+        }
+        idle()
+        saveFrame("token")
+        hold("token")
+        scenario.close()
+    }
+
+    @Test
+    fun scrolled() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        scenario.onActivity { activity ->
+            activity.findViewById<View>(R.id.advanced_header).performClick()
+        }
+        idle()
+        val file = File(extDir(), "scrolled.png")
+        val latch = CountDownLatch(1)
+        scenario.onActivity { activity ->
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.advanced_body).visibility)
+            val gap = activity.findViewById<View>(R.id.field_min_send_gap_s)
+            val cap = activity.findViewById<View>(R.id.field_daily_cap)
+            val gy = IntArray(2)
+            val cy = IntArray(2)
+            gap.getLocationOnScreen(gy)
+            cap.getLocationOnScreen(cy)
+            assertTrue("gap and cap share a row", kotlin.math.abs(gy[1] - cy[1]) < 8)
+            assertTrue(gy[0] < cy[0])
+            assertEquals("127.0.0.1", activity.findViewById<TextView>(R.id.field_bind_host).text.toString())
+            assertEquals("8765", activity.findViewById<TextView>(R.id.field_port).text.toString())
+            assertEquals("90", activity.findViewById<TextView>(R.id.field_min_send_gap_s).text.toString())
+            assertEquals("30", activity.findViewById<TextView>(R.id.field_daily_cap).text.toString())
+            drawLower(activity, file)
+            latch.countDown()
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertTrue(file.exists() && file.length() > 1000)
+        hold("scrolled")
+        scenario.close()
+    }
+
+    private fun scrollTokenIntoView(scenario: ActivityScenario<MainActivity>) {
+        val latch = CountDownLatch(1)
+        scenario.onActivity { activity ->
+            val scroll = activity.findViewById<ScrollView>(R.id.page)
+            val token = activity.findViewById<View>(R.id.token_card)
+            scroll.post {
+                val y = (token.top - (20 * activity.resources.displayMetrics.density).toInt()).coerceAtLeast(0)
+                scroll.scrollTo(0, y)
+                latch.countDown()
+            }
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        idle()
+    }
+
+    private fun drawLower(activity: Activity, file: File) {
+        val scroll = activity.findViewById<ScrollView>(R.id.page)
+        val content = scroll.getChildAt(0)
+        val advanced = activity.findViewById<View>(R.id.advanced_card)
+        val density = activity.resources.displayMetrics.density
+        val top = (advanced.top - (12 * density).toInt()).coerceAtLeast(0)
+        val width = scroll.width
+        val height = content.height - top + scroll.paddingBottom
+        check(width > 0 && height > 0) { "layout not ready w=$width h=$height" }
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.parseColor("#F8F4EE"))
+        canvas.translate(scroll.paddingLeft.toFloat(), -top.toFloat())
+        content.draw(canvas)
+        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun saveFrame(name: String) {
+        val bmp = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+            ?: error("framebuffer capture failed")
+        val file = File(extDir(), "$name-frame.png")
+        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun hold(name: String) {
+        val dir = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
+        File(dir, "ready-$name").writeText("1")
+        val done = File(dir, "done-$name")
+        val deadline = System.currentTimeMillis() + 90_000
+        while (!done.exists() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(200)
+        }
+    }
+
+    private fun idle() {
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        Thread.sleep(400)
+    }
+
+    private fun extDir(): File {
+        val dir = InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null)
+            ?: error("no external files dir")
+        dir.mkdirs()
+        return dir
+    }
+
+    private fun assertNoRelay(activity: Activity) {
+        fun walk(v: View) {
+            if (v is TextView) {
+                val t = v.text?.toString().orEmpty()
+                assertFalse(t.contains("Command relay"))
+                assertFalse(t.contains("relay_url"))
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        walk(activity.window.decorView)
+    }
+
+    private fun assertNoHolo(activity: Activity) {
+        val green = activity.getColor(android.R.color.holo_green_dark)
+        val red = activity.getColor(android.R.color.holo_red_dark)
+        fun walk(v: View) {
+            if (v is TextView) {
+                val c = v.currentTextColor
+                assertFalse("holo green on ${v.text}", c == green)
+                assertFalse("holo red on ${v.text}", c == red)
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        walk(activity.window.decorView)
+    }
+
+    companion object {
+        const val FAKE_TOKEN = "00112233445566778899aabbccddeeff0011223344556677"
+    }
+}

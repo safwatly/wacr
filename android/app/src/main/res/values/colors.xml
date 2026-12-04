@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="paper">#F8F4EE</color>
+    <color name="white">#FFFFFF</color>
+    <color name="ink">#1A0E08</color>
+    <color name="muted">#716A66</color>
+    <color name="hairline">#E6E1DA</color>
+    <color name="field">#F3EEE7</color>
+    <color name="ready_text">#1F7A3D</color>
+    <color name="ready_fill">#E5F4EA</color>
+    <color name="blocked_text">#C2410C</color>
+    <color name="blocked_fill">#FFE4D6</color>
+    <color name="warn_text">#8A5A00</color>
+    <color name="warn_fill">#FFF1C7</color>
+    <color name="token_text">#F8F4EE</color>
+    <color name="ripple_ink">#221A0E08</color>
+</resources>

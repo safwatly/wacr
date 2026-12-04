@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="page_inset">20dp</dimen>
+    <dimen name="card_padding">16dp</dimen>
+    <dimen name="card_gap">12dp</dimen>
+    <dimen name="card_radius">20dp</dimen>
+    <dimen name="block_gap">12dp</dimen>
+    <dimen name="row_min">64dp</dimen>
+    <dimen name="control_height">48dp</dimen>
+    <dimen name="field_radius">12dp</dimen>
+    <dimen name="field_pad_h">14dp</dimen>
+    <dimen name="label_gap">4dp</dimen>
+    <dimen name="chip_height">24dp</dimen>
+    <dimen name="chip_pad_h">8dp</dimen>
+    <dimen name="chip_radius">12dp</dimen>
+    <dimen name="fact_min">36dp</dimen>
+    <dimen name="hairline">1dp</dimen>
+    <dimen name="token_radius">12dp</dimen>
+    <dimen name="token_pad">14dp</dimen>
+</resources>
