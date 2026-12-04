@@ -58,6 +58,7 @@ class MainActivity : Activity() {
         val num = InputType.TYPE_CLASS_NUMBER
         field("webhook_url", "Webhook URL (empty = do not post)", c.webhookUrl, InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_CLASS_TEXT)
         field("webhook_key", "Webhook key", c.webhookKey, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        field("relay_url", "Command relay URL (empty = off). Phone dials out only. Use https if the host is public.", c.relayUrl, InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_CLASS_TEXT)
         field("bind_host", "API bind address (127.0.0.1 = this phone only; 0.0.0.0 = all interfaces)", c.bindHost)
         field("port", "API port", c.port.toString(), num)
         field("min_send_gap_s", "Minimum seconds between sends (>= 10)", c.minSendGapS.toString(), num)
@@ -94,6 +95,7 @@ class MainActivity : Activity() {
         fun v(k: String) = fields[k]?.text?.toString()?.trim().orEmpty()
         c.webhookUrl = v("webhook_url")
         c.webhookKey = v("webhook_key")
+        c.relayUrl = v("relay_url")
         c.bindHost = v("bind_host")
         v("port").toIntOrNull()?.let { c.port = it }
         v("min_send_gap_s").toLongOrNull()?.let { c.minSendGapS = it }
@@ -114,6 +116,8 @@ class MainActivity : Activity() {
             appendLine("Call guard: " + (busy ?: "idle"))
             appendLine("API: http://${r.config.bindHost}:${r.config.port}" + (RelayService.lastServerError?.let { "  error: $it" } ?: ""))
             appendLine("Webhook queue: ${r.queue.size()}  last: ${r.lastWebhookStatus}")
+            val relay = if (r.config.relayUrl.isEmpty()) "off" else "on"
+            appendLine("Command relay: $relay ${RelayService.commandStatus}".trimEnd())
         }
     }
 

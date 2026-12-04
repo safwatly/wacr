@@ -1,0 +1,372 @@
+package app.wacr.core
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.file.Files
+import java.time.ZoneOffset
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+class CommandLoopTest {
+    private val token = "0123456789abcdef0123456789abcdef"
+
+    private class Fake : Backend {
+        val calls = mutableListOf<String>()
+        override fun health() = JSONObject().put("ok", true)
+        override fun sendText(target: Target, text: String): JSONObject {
+            calls += "text:$target:$text"
+            return JSONObject().put("ok", true).put("send_pressed", true).put("delivered_tick", true)
+        }
+        override fun sendPdf(target: Target, fileName: String, bytes: ByteArray): JSONObject {
+            calls += "pdf:$fileName:${bytes.size}"
+            return JSONObject().put("ok", true).put("send_pressed", true)
+        }
+        override fun listChats(launch: Boolean): JSONObject {
+            calls += "list:$launch"
+            return JSONObject().put("ok", true).put("chats", org.json.JSONArray())
+        }
+        override fun notifications() = JSONObject().put("ok", true)
+        override fun reply(chatKey: String, text: String): JSONObject {
+            calls += "reply:$chatKey"
+            return JSONObject().put("ok", true).put("send_pressed", true)
+        }
+        override fun replyWho(chatKey: String): String? = "15550001111"
+    }
+
+    private class ScriptTransport : CommandTransport {
+        val calls = mutableListOf<Triple<String, String, String?>>()
+        var onRequest: (String, String, String?) -> TransportResponse = { method, path, _ ->
+            error("unexpected $method $path")
+        }
+        override fun request(
+            method: String,
+            pathAndQuery: String,
+            body: String?,
+            authHeader: String,
+            connectTimeoutMs: Int,
+            readTimeoutMs: Int,
+        ): TransportResponse {
+            calls += Triple(method, pathAndQuery, body)
+            return onRequest(method, pathAndQuery, body)
+        }
+        override fun closeActive() {}
+    }
+
+    private fun router(backend: Backend, tokenProvider: () -> String = { token }): ApiRouter {
+        val limiter = RateLimiter(MemoryRateStore(), { 90 }, { 30 }, { 5_000_000L }, ZoneOffset.UTC)
+        return ApiRouter(tokenProvider, backend, { null }, limiter, { emptyList() })
+    }
+
+    private fun loop(
+        backend: Backend,
+        transport: CommandTransport,
+        journal: CommandJournal = CommandJournal(MemoryJournalStore(), { 0L }),
+        baseUrl: () -> String = { "http://127.0.0.1:8787" },
+        tokenProvider: () -> String = { token },
+        sleep: (Long) -> Unit = {},
+        pollWaitS: Int = 0,
+        onStatus: (String) -> Unit = {},
+    ): CommandLoop {
+        return CommandLoop(
+            baseUrl,
+            tokenProvider,
+            router(backend, tokenProvider),
+            transport,
+            journal,
+            onStatus,
+            sleep,
+            { 0.0 },
+            pollWaitS,
+        )
+    }
+
+    @Test fun staysQueuedUntilOutboundLoopRuns() {
+        val dir = Files.createTempDirectory("wacr-relay").toFile()
+        val err = StringBuilder()
+        val proc = startRelay(dir, err)
+        try {
+            val port = proc.port
+            val send = JSONObject()
+                .put("v", 1)
+                .put("id", "cmd-send-0001")
+                .put("method", "POST")
+                .put("path", "/send_to_contact")
+                .put("query", JSONObject())
+                .put("body", JSONObject().put("contact", "15550001111").put("text", "hello"))
+            val read = JSONObject()
+                .put("v", 1)
+                .put("id", "cmd-read-0001")
+                .put("method", "GET")
+                .put("path", "/scrape_chat_list")
+                .put("query", JSONObject())
+                .put("body", JSONObject.NULL)
+            val submitted = exchange(port, "POST", "/v1/commands", send.toString())
+            assertEquals(err.toString(), 202, submitted.status)
+            val readSubmit = exchange(port, "POST", "/v1/commands", read.toString())
+            assertEquals(err.toString(), 202, readSubmit.status)
+            assertEquals("queued", command(port, "cmd-send-0001").getString("state"))
+            assertEquals("queued", command(port, "cmd-read-0001").getString("state"))
+
+            val before = listenSockets()
+            val fake = Fake()
+            val base = "http://127.0.0.1:$port"
+            val transport = HttpCommandTransport { base }
+            val cmd = CommandLoop(
+                { base },
+                { token },
+                router(fake),
+                transport,
+                CommandJournal(MemoryJournalStore(), { System.currentTimeMillis() }),
+                {},
+                { Thread.sleep(it) },
+                { 0.0 },
+                0,
+            )
+            var spins = 0
+            while (spins < 6 && !bothDone(port)) {
+                cmd.runOnce()
+                spins++
+            }
+            assertTrue("send not done stderr=$err", command(port, "cmd-send-0001").getString("state") == "done")
+            assertTrue("read not done stderr=$err", command(port, "cmd-read-0001").getString("state") == "done")
+            assertEquals(listOf("text:Number(digits=15550001111):hello", "list:false"), fake.calls.toList())
+            val sendBody = command(port, "cmd-send-0001").getJSONObject("body")
+            assertEquals(setOf("ok", "send_pressed", "delivered_tick"), keysOf(sendBody))
+            assertTrue(sendBody.getBoolean("ok"))
+            assertTrue(sendBody.getBoolean("send_pressed"))
+            assertTrue(sendBody.getBoolean("delivered_tick"))
+            val readBody = command(port, "cmd-read-0001").getJSONObject("body")
+            assertEquals(setOf("ok", "chats"), keysOf(readBody))
+            assertTrue(readBody.getBoolean("ok"))
+            assertEquals(0, readBody.getJSONArray("chats").length())
+            assertEquals(200, command(port, "cmd-send-0001").getInt("status"))
+            assertEquals(200, command(port, "cmd-read-0001").getInt("status"))
+
+            val again = exchange(port, "POST", "/v1/commands", send.toString())
+            assertEquals(200, again.status)
+            assertTrue(JSONObject(again.body).getBoolean("duplicate"))
+            cmd.runOnce()
+            assertEquals(1, fake.calls.count { it.startsWith("text:") })
+            assertEquals(listOf("text:Number(digits=15550001111):hello", "list:false"), fake.calls.toList())
+
+            val after = listenSockets()
+            assertTrue("gained LISTEN sockets: ${after - before}", (after - before).isEmpty())
+        } finally {
+            proc.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun redeliveryReplaysResultWithoutSecondSend() {
+        val fake = Fake()
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        val command = """{"v":1,"command":{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"hello"},"lease_s":240,"attempt":1}}"""
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                TransportResponse(200, command)
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"id":"cmd-send-0001","state":"done","duplicate":false,"status":200,"body":{"ok":true}}""")
+            }
+        }
+        val cmd = loop(fake, transport)
+        cmd.runOnce()
+        cmd.runOnce()
+        assertEquals(listOf("text:Number(digits=15550001111):hello"), fake.calls.toList())
+        assertEquals(2, posts.size)
+        val first = JSONObject(posts[0])
+        val second = JSONObject(posts[1])
+        assertEquals(200, first.getInt("status"))
+        assertEquals(200, second.getInt("status"))
+        assertEquals(first.getJSONObject("body").toString(), second.getJSONObject("body").toString())
+        assertTrue(second.getJSONObject("body").getBoolean("send_pressed"))
+    }
+
+    @Test fun startedPhasePostsExecutionLost() {
+        val fake = Fake()
+        val store = MemoryJournalStore()
+        store.save(
+            """[{"id":"cmd-send-0001","spec_hash":"x","phase":"started","status":0,"body":"","acked":false,"updated_ms":1}]""",
+        )
+        val journal = CommandJournal(store, { 5L })
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                TransportResponse(200, """{"v":1,"command":{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"hello"},"lease_s":240,"attempt":1}}""")
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"state":"done","duplicate":false}""")
+            }
+        }
+        loop(fake, transport, journal).runOnce()
+        assertTrue(fake.calls.isEmpty())
+        val posted = JSONObject(posts.single())
+        assertEquals(409, posted.getInt("status"))
+        assertEquals("execution_lost", posted.getJSONObject("body").getString("error"))
+        assertFalse(posted.getJSONObject("body").getBoolean("ok"))
+    }
+
+    @Test fun shortTokenDoesNotCallBackend() {
+        val fake = Fake()
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                TransportResponse(200, """{"v":1,"command":{"v":1,"id":"cmd-send-0001","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"hello"},"lease_s":240,"attempt":1}}""")
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"state":"done","duplicate":false}""")
+            }
+        }
+        loop(fake, transport, tokenProvider = { "short" }).runOnce()
+        assertTrue(fake.calls.isEmpty())
+        assertEquals(401, JSONObject(posts.single()).getInt("status"))
+        assertEquals("unauthorized", JSONObject(posts.single()).getJSONObject("body").getString("error"))
+    }
+
+    @Test fun emptyRelayUrlMakesNoConnection() {
+        val fake = Fake()
+        val transport = ScriptTransport()
+        var slept = 0L
+        loop(fake, transport, baseUrl = { "   " }, sleep = { slept = it }).runOnce()
+        assertEquals(0, transport.calls.size)
+        assertEquals(5_000L, slept)
+        assertTrue(fake.calls.isEmpty())
+    }
+
+    @Test fun relayUrlNormalize() {
+        assertEquals("http://127.0.0.1:8787", RelayUrl.normalize("http://127.0.0.1:8787"))
+        assertEquals("https://example.com/wacr", RelayUrl.normalize("https://example.com/wacr"))
+        assertEquals("", RelayUrl.normalize("http://user:pass@host/"))
+        assertEquals("", RelayUrl.normalize("https://host/path?token=abc"))
+        assertEquals("", RelayUrl.normalize("ftp://host"))
+    }
+
+    private fun keysOf(obj: JSONObject): Set<String> {
+        val out = linkedSetOf<String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) out += keys.next()
+        return out
+    }
+
+    private fun bothDone(port: Int): Boolean {
+        return command(port, "cmd-send-0001").getString("state") == "done" &&
+            command(port, "cmd-read-0001").getString("state") == "done"
+    }
+
+    private fun command(port: Int, id: String): JSONObject {
+        val res = exchange(port, "GET", "/v1/commands/$id?wait=0", null)
+        assertEquals(res.body, 200, res.status)
+        return JSONObject(res.body)
+    }
+
+    private fun exchange(port: Int, method: String, path: String, json: String?): TransportResponse {
+        var last: Exception? = null
+        repeat(40) {
+            try {
+                return once(port, method, path, json)
+            } catch (e: ConnectException) {
+                last = e
+                Thread.sleep(50)
+            }
+        }
+        throw last ?: IllegalStateException("connect failed")
+    }
+
+    private fun once(port: Int, method: String, path: String, json: String?): TransportResponse {
+        val conn = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 5_000
+        conn.requestMethod = method
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Accept", "application/json")
+        if (json != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+        }
+        try {
+            val status = conn.responseCode
+            val stream = if (status >= 400) conn.errorStream else conn.inputStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            return TransportResponse(status, text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun listenSockets(): Set<String> {
+        val found = linkedSetOf<String>()
+        for (name in listOf("/proc/self/net/tcp", "/proc/self/net/tcp6")) {
+            val file = File(name)
+            if (!file.isFile) continue
+            for (line in file.readLines().drop(1)) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 10 && parts[3].equals("0A", ignoreCase = true)) {
+                    found += "$name ${parts[1]} ${parts[9]}"
+                }
+            }
+        }
+        return found
+    }
+
+    private class RelayProc(val proc: Process, val port: Int) {
+        fun stop() {
+            proc.destroy()
+            if (!proc.waitFor(5, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                proc.waitFor(5, TimeUnit.SECONDS)
+            }
+        }
+    }
+
+    private fun startRelay(dir: File, err: StringBuilder): RelayProc {
+        val relay = relayPy()
+        val pb = ProcessBuilder("python3", relay.absolutePath, "--port", "0", "--bind", "127.0.0.1")
+        pb.directory(dir)
+        pb.environment()["WACR_RELAY_TOKEN"] = token
+        pb.environment()["WACR_RELAY_STATE"] = File(dir, "wacr-relay-state.json").absolutePath
+        pb.environment().remove("WACR_RELAY_PORT")
+        pb.environment().remove("WACR_RELAY_BIND")
+        val proc = pb.start()
+        Thread {
+            proc.errorStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.forEach { line -> synchronized(err) { err.appendLine(line) } }
+            }
+        }.apply { isDaemon = true; start() }
+        val line = AtomicReference<String?>()
+        val reader = Thread { line.set(proc.inputStream.bufferedReader(Charsets.UTF_8).readLine()) }
+        reader.start()
+        reader.join(10_000)
+        if (reader.isAlive) {
+            proc.destroyForcibly()
+            error("relay did not print a listening line; stderr=$err")
+        }
+        val text = line.get() ?: error("relay exited ${proc.exitValue()} stderr=$err")
+        val match = Regex("""wacr-relay listening 127\.0\.0\.1:(\d+)""").find(text)
+            ?: error("bad listening line '$text' stderr=$err")
+        return RelayProc(proc, match.groupValues[1].toInt())
+    }
+
+    private fun relayPy(): File {
+        val start = System.getProperty("user.dir") ?: error("user.dir is unset")
+        var dir: File? = File(start).absoluteFile
+        val seen = HashSet<String>()
+        while (dir != null && seen.add(dir.absolutePath)) {
+            val candidate = File(dir, "relay.py")
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        error("relay.py not found from $start")
+    }
+}
