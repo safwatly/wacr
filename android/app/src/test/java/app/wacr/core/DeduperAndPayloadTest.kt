@@ -39,11 +39,27 @@ class DeduperAndPayloadTest {
         val p = Payload.unread(listOf(upd("hello" to 1)))
         assertEquals("unread", p.getString("event"))
         val c = p.getJSONArray("chats").getJSONObject(0)
-        assertEquals(setOf("who", "preview", "unread", "muted"), c.keys().asSequence().toSet())
+        assertEquals(setOf("who", "preview", "unread", "muted", "number", "jid"), c.keys().asSequence().toSet())
         assertEquals("Chat", c.getString("who"))
         assertEquals("hello", c.getString("preview"))
         assertEquals(1, c.getInt("unread"))
         assertFalse(c.getBoolean("muted"))
+        assertTrue(c.isNull("number"))
+        assertTrue(c.isNull("jid"))
+    }
+
+    @Test fun unreadPayloadAddsIdentityWithoutDroppingWacdpKeys() {
+        val u = upd("hello" to 1).copy(number = "15550001111", jid = "15550001111@s.whatsapp.net")
+        val c = Payload.unread(listOf(u)).getJSONArray("chats").getJSONObject(0)
+        assertEquals("Chat", c.getString("who"))
+        assertEquals("hello", c.getString("preview"))
+        assertEquals(1, c.getInt("unread"))
+        assertFalse(c.getBoolean("muted"))
+        assertEquals("15550001111", c.getString("number"))
+        assertEquals("15550001111@s.whatsapp.net", c.getString("jid"))
+        val detail = Payload.detail(u)
+        assertEquals("15550001111", detail.getString("number"))
+        assertEquals("k", detail.getString("chat_key"))
     }
 
     @Test fun wedgePayload() {

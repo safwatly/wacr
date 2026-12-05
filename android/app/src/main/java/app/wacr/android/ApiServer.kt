@@ -22,6 +22,16 @@ class ApiServer(host: String, port: Int, private val router: ApiRouter) : NanoHT
         }
         val q = session.parameters.mapValues { it.value.firstOrNull().orEmpty() }
         val r = router.handle(session.method.name, session.uri, q, session.headers["authorization"], body)
+        if (r.bytes != null) {
+            val status = object : Response.IStatus {
+                override fun getDescription() = "${r.status} ${REASONS[r.status] ?: "Status"}"
+                override fun getRequestStatus() = r.status
+            }
+            val mime = r.contentType ?: "application/octet-stream"
+            val resp = newFixedLengthResponse(status, mime, java.io.ByteArrayInputStream(r.bytes), r.bytes.size.toLong())
+            r.headers.forEach { (k, v) -> resp.addHeader(k, v) }
+            return resp
+        }
         return json(r.status, r.body.toString())
     }
 
