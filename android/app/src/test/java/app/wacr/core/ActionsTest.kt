@@ -7,6 +7,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.time.ZoneOffset
 
 class ActionsTest {
@@ -173,11 +174,58 @@ class ActionsTest {
         assertEquals(ReadOpen.DIGITS, (digitsWin as ReadOpen.Ok).verifiedBy)
     }
 
+    @Test fun readUriHasNoTextAndReadChatOnUiDoesNotTapSend() {
+        val uri = ChatMatch.readUri("15550001111")
+        assertEquals("whatsapp://send?phone=15550001111", uri)
+        val keys = uri.substringAfter('?', "").split('&').map { it.substringBefore('=') }
+        assertEquals(listOf("phone"), keys)
+        assertFalse(keys.contains("text"))
+
+        val read = functionSource("AndroidBackend.kt", "readChatOnUi")
+        assertTrue(read.contains("ChatMatch.readUri("))
+        assertFalse(read.contains("text="))
+        assertFalse(read.contains("&text"))
+        assertFalse(read.contains("findSend"))
+        assertFalse(read.contains("setText"))
+        assertFalse(read.contains("\"send\""))
+
+        val voice = functionSource("AndroidBackend.kt", "voiceNoteOnUi")
+        assertTrue(voice.contains("ChatMatch.readUri("))
+        assertFalse(voice.contains("text="))
+        assertFalse(voice.contains("&text"))
+        assertFalse(voice.contains("findSend"))
+        assertFalse(voice.contains("setText"))
+    }
+
     @Test fun readOpenedRejectsTheSameNamedChat() {
         val target = Target.Number("15145625151")
         assertTrue(ChatMatch.readOpened("Hossam", "online", target, "", "Hossam") is ReadOpen.NotVerified)
         assertTrue(ChatMatch.readOpened("Hossam", "online", target, "", "  Hossam  ") is ReadOpen.NotVerified)
         assertTrue(ChatMatch.readOpened(null, null, target, "", null) is ReadOpen.Waiting)
         assertTrue(ChatMatch.readOpened("  ", null, target, "", null) is ReadOpen.Waiting)
+    }
+
+    private fun functionSource(fileName: String, name: String): String {
+        val src = sourceFile(fileName).readText()
+        val marker = "fun $name"
+        val start = src.indexOf(marker)
+        assertTrue("missing $marker", start >= 0)
+        val next = Regex("\n    (?:override|private|internal) fun ").find(src, start + marker.length)
+        return src.substring(start, next?.range?.first ?: src.length)
+    }
+
+    private fun sourceFile(name: String): File {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        val seen = HashSet<String>()
+        while (dir != null && seen.add(dir.absolutePath)) {
+            val hits = listOf(
+                File(dir, "app/src/main/java/app/wacr/android/$name"),
+                File(dir, "android/app/src/main/java/app/wacr/android/$name"),
+                File(dir, "src/main/java/app/wacr/android/$name"),
+            )
+            hits.firstOrNull { it.isFile }?.let { return it }
+            dir = dir.parentFile
+        }
+        error("could not find $name from ${System.getProperty("user.dir")}")
     }
 }

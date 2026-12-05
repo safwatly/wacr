@@ -3,6 +3,7 @@ package app.wacr.core
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneOffset
@@ -200,31 +201,77 @@ class ApiRouterTest {
     }
 
     @Test fun asleepOrLockedScreenRefusesUiActionsWithoutCallingBackend() {
+        var waits = 0
+        val waiter = UnlockWaiter { _, _ ->
+            waits += 1
+            screen = ScreenSnapshot(true, false)
+            UnlockWait(true, 1)
+        }
+        val gated = ApiRouter({ token }, acting(), { busy }, limiter, { allow }, { screen }, unlock = waiter)
+        val pdf = Base64.getEncoder().encodeToString("%PDF-1.4 test".toByteArray())
         screen = ScreenSnapshot(interactive = false, keyguardLocked = true)
-        val send = call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""")
-        assertEquals(409, send.status)
-        assertEquals("screen_off", send.body.getString("error"))
-        assertEquals(409, call("GET", "/read_chat", q = mapOf("contact" to "15550001111")).status)
-        assertEquals(409, call("GET", "/voice_note", q = mapOf("contact" to "15550001111")).status)
-        assertEquals(409, call("GET", "/scrape_chat_list", q = mapOf("launch" to "1")).status)
+        val asleep = listOf(
+            gated.handle("POST", "/send_to_contact", emptyMap(), auth, """{"contact":"15550001111","text":"x"}"""),
+            gated.handle("POST", "/send_media_to_contact", emptyMap(), auth, """{"contact":"15550001111","file_name":"a.pdf","pdf_base64":"$pdf"}"""),
+            gated.handle("POST", "/react_to_message", emptyMap(), auth, """{"contact":"15550001111","needle":"hi","emoji":"👍"}"""),
+            gated.handle("GET", "/read_chat", mapOf("contact" to "15550001111"), auth, null),
+            gated.handle("GET", "/voice_note", mapOf("contact" to "15550001111"), auth, null),
+            gated.handle("GET", "/scrape_chat_list", mapOf("launch" to "1"), auth, null),
+        )
+        asleep.forEach { assertScreenBody(it, "screen_off") }
+        assertEquals(0, waits)
         assertTrue(fake.calls.isEmpty())
-        assertEquals(200, call("GET", "/scrape_chat_list").status)
-        assertEquals(listOf("list:false"), fake.calls)
+        val health = gated.handle("GET", "/health", emptyMap(), auth, null)
+        assertEquals(200, health.status)
+        assertFalse(health.body.getBoolean("screen_interactive"))
+        assertTrue(health.body.getBoolean("keyguard_locked"))
+        val listed = gated.handle("GET", "/scrape_chat_list", emptyMap(), auth, null)
+        assertEquals(200, listed.status)
+        assertEquals(listOf("list:false"), fake.calls.toList())
+        val reply = gated.handle("POST", "/reply", emptyMap(), auth, """{"chat_key":"k","text":"hi"}""")
+        assertEquals(200, reply.status)
+        assertEquals(listOf("list:false", "reply:k"), fake.calls.toList())
+
         screen = ScreenSnapshot(interactive = true, keyguardLocked = true)
-        val locked = call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""")
-        assertEquals(409, locked.status)
-        assertEquals("screen_locked", locked.body.getString("error"))
-        assertEquals(listOf("list:false"), fake.calls)
+        val locked = listOf(
+            gated.handle("POST", "/send_to_contact", mapOf("wait_unlock" to "60"), auth, """{"contact":"15550001111","text":"x"}"""),
+            gated.handle("POST", "/send_media_to_contact", emptyMap(), auth, """{"contact":"15550001111","file_name":"a.pdf","pdf_base64":"$pdf"}"""),
+            gated.handle("POST", "/react_to_message", mapOf("wait_unlock" to "0"), auth, """{"contact":"15550001111","needle":"hi","emoji":"👍"}"""),
+            gated.handle("GET", "/read_chat", mapOf("contact" to "15550001111", "wait_unlock" to "0"), auth, null),
+            gated.handle("GET", "/voice_note", mapOf("contact" to "15550001111"), auth, null),
+            gated.handle("GET", "/scrape_chat_list", mapOf("launch" to "1"), auth, null),
+        )
+        locked.forEach { assertScreenBody(it, "screen_locked") }
+        assertEquals(0, waits)
+        assertEquals(listOf("list:false", "reply:k"), fake.calls.toList())
+        val still = gated.handle("GET", "/health", emptyMap(), auth, null)
+        assertEquals(200, still.status)
+        assertTrue(still.body.getBoolean("screen_interactive"))
+        assertTrue(still.body.getBoolean("keyguard_locked"))
+        val replyAgain = gated.handle("POST", "/reply", emptyMap(), auth, """{"chat_key":"k","text":"again"}""")
+        assertEquals(429, replyAgain.status)
+        assertEquals("SEND_TOO_SOON", replyAgain.body.getString("error"))
     }
 
     @Test fun readChatDoesNotConsumeTheSendBudget() {
+        fake.readResult = JSONObject().put("ok", true).put("messages", org.json.JSONArray())
+            .put("send_pressed", true).put("action_pressed", true)
+        fake.voiceResult.put("send_pressed", true).put("action_pressed", true)
         val q = mapOf("contact" to "+1 555 000 1111", "limit" to "10")
         assertEquals(200, call("GET", "/read_chat", q = q).status)
         assertEquals("read:Number(digits=15550001111):10", fake.calls.last())
+        assertEquals(200, call("GET", "/voice_note", q = mapOf("contact" to "15550001111")).status)
+        assertEquals(0, limiter.status()["sent_today"])
         assertEquals(200, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""").status)
+        assertEquals(1, limiter.status()["sent_today"])
         assertEquals(200, call("GET", "/read_chat", q = mapOf("contact" to "15550001111")).status)
+        assertEquals(200, call("GET", "/voice_note", q = mapOf("contact" to "15550001111")).status)
+        assertEquals(1, limiter.status()["sent_today"])
         assertEquals(429, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"y"}""").status)
-        assertEquals(3, fake.calls.size)
+        assertEquals(1, fake.calls.count { it.startsWith("text") })
+        assertTrue(fake.calls.none { it.startsWith("reply") })
+        assertTrue(fake.calls.filter { it.startsWith("read") || it.startsWith("voice") }
+            .none { it.startsWith("text") || it.startsWith("reply") })
     }
 
     @Test fun readChatRespectsCallGuard() {
@@ -294,7 +341,8 @@ class ApiRouterTest {
         assertEquals("fresh_open", r.headers["X-Wacr-Verified-By"])
         assertEquals("share", r.headers["X-Wacr-Source"])
         assertEquals("attachment; filename=\"voice.ogg\"", r.headers["Content-Disposition"])
-        assertFalse(r.body.has("audio_base64"))
+        assertEquals("15550001111", r.headers["X-Wacr-Contact"])
+        assertEquals(fake.voiceResult.getString("audio_base64"), r.body.getString("audio_base64"))
         assertEquals("voice:Number(digits=15550001111):0:19:41", fake.calls.last())
         assertEquals(200, call("GET", "/voice_note", q = mapOf("contact" to "15550001111")).status)
         assertEquals(200, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""").status)
@@ -317,89 +365,107 @@ class ApiRouterTest {
         assertTrue(fake.calls.none { it.startsWith("text") })
     }
 
-    @Test fun waitUnlockZeroFailsImmediately() {
-        screen = ScreenSnapshot(interactive = false, keyguardLocked = false)
-        var called = false
+    @Test fun waitUnlockIsIgnoredAndALockedScreenDoesNotWait() {
+        var waits = 0
         val waiter = UnlockWaiter { _, _ ->
-            called = true
-            UnlockWait(true, 0)
+            waits += 1
+            screen = ScreenSnapshot(true, false)
+            UnlockWait(true, 1)
         }
         val r = ApiRouter({ token }, fake, { busy }, limiter, { allow }, { screen }, unlock = waiter)
-        val res = r.handle("GET", "/read_chat", mapOf("contact" to "15550001111", "wait_unlock" to "0"), auth, null)
-        assertEquals(409, res.status)
-        assertEquals("screen_off", res.body.getString("error"))
-        assertFalse(res.body.has("waited_s"))
-        assertFalse(called)
-        assertTrue(fake.calls.isEmpty())
+        val sent = r.handle(
+            "POST", "/send_to_contact", mapOf("wait_unlock" to "nope"), auth,
+            """{"contact":"15550001111","text":"x"}""",
+        )
+        assertEquals(200, sent.status)
+        assertNotEquals("bad_wait_unlock", sent.body.optString("error"))
+        assertEquals(0, waits)
+        val odd = r.handle(
+            "GET", "/read_chat", mapOf("contact" to "15550001111", "wait_unlock" to "121"), auth, null,
+        )
+        assertEquals(200, odd.status)
+        assertEquals(0, waits)
+        screen = ScreenSnapshot(interactive = false, keyguardLocked = false)
+        val asleep = r.handle(
+            "GET", "/read_chat", mapOf("contact" to "15550001111", "wait_unlock" to "0"), auth, null,
+        )
+        assertScreenBody(asleep, "screen_off")
+        assertEquals(0, waits)
+        assertEquals(2, fake.calls.size)
     }
 
-    @Test fun badWaitUnlockIs400() {
-        assertEquals("bad_wait_unlock", call("GET", "/read_chat", q = mapOf("contact" to "15550001111", "wait_unlock" to "121")).body.getString("error"))
-        assertEquals("bad_wait_unlock", call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""", q = mapOf("wait_unlock" to "nope")).body.getString("error"))
-        assertTrue(fake.calls.isEmpty())
-    }
-
-    @Test fun unlockTimeoutReportsWaitedAndDoesNotSend() {
+    @Test fun lockedScreenFailsBeforeTheBackendAndDoesNotWait() {
         screen = ScreenSnapshot(interactive = true, keyguardLocked = true)
-        val waiter = UnlockWaiter { phrase, timeout ->
-            assertEquals("send 15550001111", phrase)
-            assertEquals(60, timeout)
-            UnlockWait(false, 60)
+        var waits = 0
+        val waiter = UnlockWaiter { _, _ ->
+            waits += 1
+            screen = ScreenSnapshot(true, false)
+            UnlockWait(true, 60)
         }
         val r = ApiRouter({ token }, fake, { busy }, limiter, { allow }, { screen }, unlock = waiter)
-        val res = r.handle("POST", "/send_to_contact", mapOf("wait_unlock" to "60"), auth, """{"contact":"15550001111","text":"x"}""")
-        assertEquals(409, res.status)
-        assertEquals("screen_locked", res.body.getString("error"))
-        assertEquals(60, res.body.getInt("waited_s"))
+        val res = r.handle(
+            "POST", "/send_to_contact", mapOf("wait_unlock" to "60"), auth,
+            """{"contact":"15550001111","text":"x"}""",
+        )
+        assertScreenBody(res, "screen_locked")
+        assertEquals(0, waits)
         assertTrue(fake.calls.isEmpty())
         screen = ScreenSnapshot(true, false)
         assertEquals(200, r.handle("POST", "/send_to_contact", emptyMap(), auth, """{"contact":"15550001111","text":"x"}""").status)
+        assertEquals(0, waits)
     }
 
-    @Test fun unlockWaitDoesNotCountAsASend() {
-        assertEquals(200, call("POST", "/send_to_contact", """{"contact":"15550001111","text":"x"}""").status)
-        now += 30_000
-        screen = ScreenSnapshot(interactive = false, keyguardLocked = true)
-        val waiter = UnlockWaiter { phrase, _ ->
-            assertTrue(phrase.startsWith("send "))
+    @Test fun lockedRefusalDoesNotCountAsASend() {
+        var waits = 0
+        val waiter = UnlockWaiter { _, _ ->
+            waits += 1
             now += 20_000
             screen = ScreenSnapshot(true, false)
             UnlockWait(true, 20)
         }
         val r = ApiRouter({ token }, fake, { busy }, limiter, { allow }, { screen }, unlock = waiter)
-        val second = r.handle("POST", "/send_to_contact", mapOf("wait_unlock" to "60"), auth, """{"contact":"15550001111","text":"y"}""")
-        assertEquals(429, second.status)
-        assertEquals("SEND_TOO_SOON", second.body.getString("error"))
+        assertEquals(200, r.handle("POST", "/send_to_contact", emptyMap(), auth, """{"contact":"15550001111","text":"x"}""").status)
+        assertEquals(1, limiter.status()["sent_today"])
+        screen = ScreenSnapshot(interactive = false, keyguardLocked = true)
+        val second = r.handle(
+            "POST", "/send_to_contact", mapOf("wait_unlock" to "60"), auth,
+            """{"contact":"15550001111","text":"y"}""",
+        )
+        assertScreenBody(second, "screen_off")
+        assertEquals(0, waits)
         assertEquals(1, fake.calls.count { it.startsWith("text") })
         assertEquals(1, limiter.status()["sent_today"])
+        screen = ScreenSnapshot(true, false)
+        val third = r.handle("POST", "/send_to_contact", emptyMap(), auth, """{"contact":"15550001111","text":"y"}""")
+        assertEquals(429, third.status)
+        assertEquals("SEND_TOO_SOON", third.body.getString("error"))
+        assertEquals(1, limiter.status()["sent_today"])
+        assertEquals(0, waits)
     }
 
-    @Test fun unlockThenRetryWhenTheScreenLocksAgain() {
-        screen = ScreenSnapshot(interactive = false, keyguardLocked = false)
+    @Test fun screenErrorFromTheBackendIsNotRetried() {
+        screen = ScreenSnapshot(true, false)
         var reads = 0
         val backend = object : Backend by fake {
             override fun readChat(target: Target, limit: Int): JSONObject {
-                reads++
-                return if (reads == 1) {
-                    screen = ScreenSnapshot(false, false)
-                    JSONObject().put("ok", false).put("error", "screen_off")
-                } else {
-                    JSONObject().put("ok", true).put("messages", org.json.JSONArray())
-                }
+                reads += 1
+                screen = ScreenSnapshot(false, false)
+                return JSONObject().put("ok", false).put("error", "screen_off").put("detail", "asleep")
             }
         }
         var waits = 0
-        val waiter = UnlockWaiter { phrase, _ ->
-            waits++
-            assertEquals("read 15550001111", phrase)
+        val waiter = UnlockWaiter { _, _ ->
+            waits += 1
             screen = ScreenSnapshot(true, false)
             UnlockWait(true, 5)
         }
         val r = ApiRouter({ token }, backend, { busy }, limiter, { allow }, { screen }, unlock = waiter)
         val res = r.handle("GET", "/read_chat", mapOf("contact" to "15550001111", "wait_unlock" to "30"), auth, null)
-        assertEquals(200, res.status)
-        assertEquals(2, reads)
-        assertEquals(2, waits)
+        assertEquals(409, res.status)
+        assertEquals("screen_off", res.body.getString("error"))
+        assertFalse(res.body.has("waited_s"))
+        assertEquals(1, reads)
+        assertEquals(0, waits)
     }
 
     @Test fun backgroundStartBlockedWhileAlreadyUnlockedDoesNotWait() {
@@ -420,32 +486,59 @@ class ApiRouterTest {
         assertEquals(1, fake.calls.count { it.startsWith("voice") })
     }
 
-    @Test fun reactWaitsForUnlockBeforeCallingTheBackend() {
+    @Test fun reactOnALockedScreenDoesNotWaitOrCallTheBackend() {
         screen = ScreenSnapshot(true, true)
-        val actions = object : Backend by fake, app.wacr.core.ActionBackend {
-            override fun replyToMessage(target: Target, needle: String, text: String, time: String?) = JSONObject()
-            override fun reactToMessage(target: Target, needle: String, emoji: String, time: String?): JSONObject {
-                fake.calls += "react"
-                return JSONObject().put("ok", true).put("action_pressed", true)
-            }
-            override fun editOutgoing(target: Target, needle: String, text: String, time: String?) = JSONObject()
-            override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String?) = JSONObject()
-            override fun forwardMessage(from: Target, needle: String, to: Target, time: String?) = JSONObject()
-            override fun archiveChat(target: Target, unarchive: Boolean) = JSONObject()
-        }
-        val waiter = UnlockWaiter { phrase, timeout ->
-            assertEquals("react in self", phrase)
-            assertEquals(45, timeout)
+        var waits = 0
+        val waiter = UnlockWaiter { _, _ ->
+            waits += 1
             screen = ScreenSnapshot(true, false)
             UnlockWait(true, 3)
         }
-        val r = ApiRouter({ token }, actions, { null }, limiter, { allow }, { screen }, unlock = waiter)
+        val r = ApiRouter({ token }, acting(), { null }, limiter, { allow }, { screen }, unlock = waiter)
         val res = r.handle(
             "POST", "/react_to_message", mapOf("wait_unlock" to "45"), auth,
             """{"contact":"self","needle":"hi","emoji":"👍"}""",
         )
-        assertEquals(200, res.status)
-        assertEquals(listOf("react"), fake.calls)
+        assertScreenBody(res, "screen_locked")
+        assertTrue(fake.calls.isEmpty())
+        assertEquals(0, waits)
+        assertEquals(0, limiter.status()["sent_today"])
+        screen = ScreenSnapshot(true, false)
+        val ok = r.handle(
+            "POST", "/react_to_message", emptyMap(), auth,
+            """{"contact":"self","needle":"hi","emoji":"👍"}""",
+        )
+        assertEquals(200, ok.status)
+        assertEquals(listOf("react"), fake.calls.toList())
         assertEquals(1, limiter.status()["sent_today"])
+        assertEquals(0, waits)
+    }
+
+    private fun acting(): Backend = object : Backend by fake, ActionBackend {
+        override fun replyToMessage(target: Target, needle: String, text: String, time: String?) = JSONObject()
+        override fun reactToMessage(target: Target, needle: String, emoji: String, time: String?): JSONObject {
+            fake.calls += "react"
+            return JSONObject().put("ok", true).put("action_pressed", true)
+        }
+        override fun editOutgoing(target: Target, needle: String, text: String, time: String?) = JSONObject()
+        override fun deleteOutgoing(target: Target, needle: String, forMe: Boolean, forMeOk: Boolean, time: String?) = JSONObject()
+        override fun forwardMessage(from: Target, needle: String, to: Target, time: String?) = JSONObject()
+        override fun archiveChat(target: Target, unarchive: Boolean) = JSONObject()
+    }
+
+    private fun assertScreenBody(res: ApiResponse, error: String) {
+        assertEquals(409, res.status)
+        assertEquals(setOf("ok", "error"), bodyKeys(res.body))
+        assertFalse(res.body.getBoolean("ok"))
+        assertEquals(error, res.body.getString("error"))
+        assertFalse(res.body.has("waited_s"))
+        assertFalse(res.body.has("detail"))
+    }
+
+    private fun bodyKeys(body: JSONObject): Set<String> {
+        val out = linkedSetOf<String>()
+        val keys = body.keys()
+        while (keys.hasNext()) out += keys.next()
+        return out
     }
 }

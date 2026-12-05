@@ -301,7 +301,7 @@ class AndroidBackend(
         var verifiedBy: String? = null
         try {
             ctx.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$digits")).setPackage(pkg)
+                Intent(Intent.ACTION_VIEW, Uri.parse(ChatMatch.readUri(digits))).setPackage(pkg)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             )
             val title = waitFor(12_000) {
@@ -367,7 +367,7 @@ class AndroidBackend(
         var armed = false
         try {
             ctx.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$digits")).setPackage(pkg)
+                Intent(Intent.ACTION_VIEW, Uri.parse(ChatMatch.readUri(digits))).setPackage(pkg)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             )
             val title = waitFor(12_000) {

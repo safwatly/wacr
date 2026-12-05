@@ -207,6 +207,9 @@ object ChatMatch {
         return null
     }
 
+    /** Open a chat without prefilling the compose box. No `text` query key, so a read cannot type. */
+    fun readUri(digits: String): String = "whatsapp://send?phone=$digits"
+
     /**
      * Read-only open check. The caller has already seen this intent bring WhatsApp to the foreground
      * and a conversation (`entry` / `list`) on screen. A saved contact's header is a name, and a read

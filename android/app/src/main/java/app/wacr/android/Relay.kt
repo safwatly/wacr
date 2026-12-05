@@ -32,7 +32,6 @@ class Relay private constructor(private val app: Context) {
     val backend = AndroidBackend(app, this, screen)
     val router = ApiRouter(
         { config.token }, backend, guard, limiter, { config.allowedTargets }, screen,
-        unlock = AndroidUnlockWaiter(app, screen),
     )
     private val io = Executors.newSingleThreadExecutor()
 

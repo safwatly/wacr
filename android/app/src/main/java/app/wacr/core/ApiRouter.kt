@@ -60,7 +60,8 @@ class ApiRouter(
     private val limiter: RateLimiter,
     private val allowlist: () -> Collection<String>,
     private val screen: ScreenProbe = ScreenProbe { ScreenSnapshot(true, false) },
-    // Tests omit this. It returns at once, so a locked screen still fails without sleeping.
+    // Not used on the request path. Callers may still pass one; await is never invoked.
+    @Suppress("unused")
     private val unlock: UnlockWaiter = UnlockWaiter { _, _ -> UnlockWait(false, 0) },
     private val maxPdfBytes: Int = 16 * 1024 * 1024,
     private val maxAudioBytes: Int = 8 * 1024 * 1024,
@@ -78,15 +79,15 @@ class ApiRouter(
                 p == "/scrape_chat_list" && method == "GET" -> chatList(query)
                 p == "/read_chat" && method == "GET" -> readChat(query)
                 p == "/voice_note" && method == "GET" -> voiceNote(query)
-                p == "/send_to_contact" && method == "POST" -> sendText(query, json(body))
-                p == "/send_media_to_contact" && method == "POST" -> sendPdf(query, json(body))
+                p == "/send_to_contact" && method == "POST" -> sendText(json(body))
+                p == "/send_media_to_contact" && method == "POST" -> sendPdf(json(body))
                 p == "/reply" && method == "POST" -> reply(json(body))
-                p == "/reply_to_message" && method == "POST" -> replyToMessage(query, json(body))
-                p == "/react_to_message" && method == "POST" -> reactToMessage(query, json(body))
-                p == "/edit_outgoing" && method == "POST" -> editOutgoing(query, json(body))
-                p == "/delete_outgoing" && method == "POST" -> deleteOutgoing(query, json(body))
-                p == "/forward_message" && method == "POST" -> forwardMessage(query, json(body))
-                p == "/archive_chat" && method == "POST" -> archiveChat(query, json(body))
+                p == "/reply_to_message" && method == "POST" -> replyToMessage(json(body))
+                p == "/react_to_message" && method == "POST" -> reactToMessage(json(body))
+                p == "/edit_outgoing" && method == "POST" -> editOutgoing(json(body))
+                p == "/delete_outgoing" && method == "POST" -> deleteOutgoing(json(body))
+                p == "/forward_message" && method == "POST" -> forwardMessage(json(body))
+                p == "/archive_chat" && method == "POST" -> archiveChat(json(body))
                 p in ROUTES -> err(405, "method_not_allowed")
                 else -> err(404, "not_found")
             }
@@ -128,7 +129,7 @@ class ApiRouter(
         val resolved = resolveContact(q)
         if (resolved is Resolved.Err) return resolved.response
         val ok = resolved as Resolved.Ok
-        return uiCall(q, "read ${ok.label}", rateLimit = false, allow = { null }) {
+        return uiCall(rateLimit = false, allow = { null }) {
             backend.readChat(ok.target, limit)
         }
     }
@@ -147,32 +148,24 @@ class ApiRouter(
         val resolved = resolveContact(q)
         if (resolved is Resolved.Err) return resolved.response
         val ok = resolved as Resolved.Ok
-        return uiCall(q, "fetch a voice note from ${ok.label}", rateLimit = false, allow = { null }) {
+        return uiCall(rateLimit = false, allow = { null }) {
             backend.voiceNote(ok.target, index, time)
         }
     }
 
     private sealed class Resolved {
-        class Ok(val target: Target, val label: String) : Resolved()
+        class Ok(val target: Target) : Resolved()
         class Err(val response: ApiResponse) : Resolved()
     }
 
     private fun resolveContact(q: Map<String, String>): Resolved {
         val contact = q["contact"]?.trim().orEmpty()
         val key = q["chat_key"]?.trim().orEmpty()
-        if (contact.isNotEmpty()) {
-            val t = Targets.parse(contact)
-            return Resolved.Ok(t, who(t))
-        }
+        if (contact.isNotEmpty()) return Resolved.Ok(Targets.parse(contact))
         if (key.isEmpty()) throw BadRequest("missing_contact")
         val chat = backend.findChat(key) ?: return Resolved.Err(err(404, "unknown_chat_key"))
         val digits = chat.number?.takeIf { it.isNotBlank() } ?: return Resolved.Err(err(400, "number_unknown"))
-        return Resolved.Ok(Target.Number(digits), digits)
-    }
-
-    private fun who(t: Target) = when (t) {
-        is Target.Number -> t.digits
-        Target.Self -> "self"
+        return Resolved.Ok(Target.Number(digits))
     }
 
     private fun withScreen(h: JSONObject): JSONObject {
@@ -180,93 +173,38 @@ class ApiRouter(
         return h.put("screen_interactive", s.interactive).put("keyguard_locked", s.keyguardLocked)
     }
 
-    /** Launching a scrape still fails immediately. UI actions wait; see [uiCall]. */
+    /** Immediate refusal. The body is only ok and error. Nothing is opened. */
     private fun screenBlock(): ApiResponse? {
         val reason = ScreenGate.blockReason(screen.read()) ?: return null
         return ApiResponse(409, JSONObject().put("ok", false).put("error", reason))
     }
 
     /**
-     * One UI action. A locked or asleep phone posts a prompt and waits (up to wait_unlock seconds,
-     * default 60) instead of failing, then runs [run]. Time spent waiting is not a send.
-     * [background_start_blocked] waits only while the screen is still off or locked.
+     * One UI action. A locked or asleep phone returns 409 before [run] and does not wait.
+     * [rateLimit] false (reads and voice notes) never checks or records the send budget,
+     * even when the backend JSON says send_pressed or action_pressed.
+     * A screen_off or background_start_blocked result is returned once.
      */
     private fun uiCall(
-        q: Map<String, String>,
-        phrase: String,
         rateLimit: Boolean,
         allow: () -> ApiResponse?,
         run: () -> JSONObject,
     ): ApiResponse {
-        val budget = waitBudget(q)
         return withSendLock {
             allow()?.let { return@withSendLock it }
             guard.busyReason()?.let { return@withSendLock busy(it) }
-            var waited = 0
-            var spins = 0
-            while (true) {
-                val blocked = ScreenGate.blockReason(screen.read())
-                if (blocked != null) {
-                    val before = waited
-                    val pause = pauseFor(phrase, budget, waited)
-                    waited = pause.waited
-                    spins = if (pause.waited == before) spins + 1 else 0
-                    if (!pause.ok || spins > 4) return@withSendLock locked(blocked, waited, budget)
-                    continue
+            screenBlock()?.let { return@withSendLock it }
+            if (rateLimit) {
+                when (val d = limiter.check()) {
+                    is RateDecision.Denied -> return@withSendLock ApiResponse(
+                        429,
+                        JSONObject().put("ok", false).put("error", d.error).put("retry_after_s", d.retryAfterS),
+                    )
+                    RateDecision.Ok -> {}
                 }
-                guard.busyReason()?.let { return@withSendLock busy(it) }
-                if (rateLimit) {
-                    when (val d = limiter.check()) {
-                        is RateDecision.Denied -> return@withSendLock ApiResponse(
-                            429,
-                            JSONObject().put("ok", false).put("error", d.error).put("retry_after_s", d.retryAfterS),
-                        )
-                        RateDecision.Ok -> {}
-                    }
-                }
-                val r = run()
-                if (r.optBoolean("send_pressed") || r.optBoolean("action_pressed")) {
-                    return@withSendLock liftAudio(finish(r))
-                }
-                val err = r.optString("error")
-                if (r.optBoolean("ok") || err !in PRECONDITION) return@withSendLock liftAudio(finish(r))
-                val still = ScreenGate.blockReason(screen.read())
-                if (still == null) return@withSendLock liftAudio(finish(r))
-                val before = waited
-                val pause = pauseFor(phrase, budget, waited)
-                waited = pause.waited
-                spins = if (pause.waited == before) spins + 1 else 0
-                if (!pause.ok || spins > 4) return@withSendLock locked(still, waited, budget, r)
             }
-            error("unreachable")
+            liftAudio(finish(run(), rateLimit))
         }
-    }
-
-    private data class Pause(val ok: Boolean, val waited: Int)
-
-    private fun pauseFor(phrase: String, budget: Int, waited: Int): Pause {
-        val left = budget - waited
-        if (left <= 0) return Pause(false, waited)
-        val w = unlock.await(phrase, left)
-        val total = (waited + w.waitedS.coerceAtLeast(0)).coerceAtMost(budget)
-        val ok = w.unlocked && ScreenGate.blockReason(screen.read()) == null
-        return Pause(ok, total)
-    }
-
-    private fun waitBudget(q: Map<String, String>): Int {
-        val raw = q["wait_unlock"]
-        if (raw.isNullOrBlank()) return 60
-        val n = raw.toIntOrNull() ?: throw BadRequest("bad_wait_unlock")
-        if (n !in 0..120) throw BadRequest("bad_wait_unlock")
-        return n
-    }
-
-    private fun locked(error: String, waited: Int, budget: Int, prior: JSONObject? = null): ApiResponse {
-        val body = JSONObject().put("ok", false).put("error", error)
-        val detail = prior?.optString("detail").orEmpty()
-        if (detail.isNotEmpty()) body.put("detail", detail)
-        if (budget > 0) body.put("waited_s", waited.coerceAtLeast(0))
-        return ApiResponse(409, body)
     }
 
     private fun allowTarget(t: Target, strict: Boolean = false): ApiResponse? {
@@ -288,17 +226,17 @@ class ApiRouter(
         }
     }
 
-    private fun sendText(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun sendText(b: JSONObject): ApiResponse {
         val target = Targets.parse(b.optString("contact"))
         val text = b.optString("text")
         if (text.isBlank()) throw BadRequest("missing_text")
         if (text.length > 4000) throw BadRequest("text_too_long")
-        return uiCall(q, "send ${who(target)}", rateLimit = true, allow = { allowTarget(target) }) {
+        return uiCall(rateLimit = true, allow = { allowTarget(target) }) {
             backend.sendText(target, text)
         }
     }
 
-    private fun sendPdf(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun sendPdf(b: JSONObject): ApiResponse {
         val target = Targets.parse(b.optString("contact"))
         if (b.optString("caption").isNotEmpty()) return notImpl("captions are not supported on the phone path")
         val name = b.optString("file_name").ifEmpty { b.optString("file") }.substringAfterLast('/')
@@ -312,7 +250,7 @@ class ApiRouter(
         }
         if (bytes.size > maxPdfBytes) return err(413, "file_too_large")
         if (bytes.size < 5 || String(bytes, 0, 5, Charsets.US_ASCII) != "%PDF-") throw BadRequest("not_a_pdf")
-        return uiCall(q, "send a file to ${who(target)}", rateLimit = true, allow = { allowTarget(target) }) {
+        return uiCall(rateLimit = true, allow = { allowTarget(target) }) {
             backend.sendPdf(target, name, bytes)
         }
     }
@@ -333,7 +271,7 @@ class ApiRouter(
                 )
                 RateDecision.Ok -> {}
             }
-            finish(backend.reply(key, text))
+            finish(backend.reply(key, text), rateLimit = true)
         }
     }
 
@@ -359,10 +297,8 @@ class ApiRouter(
         return t
     }
 
-    /** Shared gate for every message action: backend present, lock, allowlist, call guard, unlock wait, rate limit. */
+    /** Shared gate for every message action: backend present, lock, allowlist, call guard, screen, rate limit. */
     private fun action(
-        q: Map<String, String>,
-        phrase: String,
         vararg targets: Target,
         strictFrom: Int = -1,
         run: (ActionBackend) -> JSONObject,
@@ -371,7 +307,7 @@ class ApiRouter(
             501,
             JSONObject().put("ok", false).put("error", "not_implemented").put("detail", "backend has no message actions"),
         )
-        return uiCall(q, phrase, rateLimit = true, allow = {
+        return uiCall(rateLimit = true, allow = {
             var denied: ApiResponse? = null
             for ((i, t) in targets.withIndex()) {
                 val hit = allowTarget(t, strict = i == strictFrom)
@@ -384,54 +320,57 @@ class ApiRouter(
         }) { run(a) }
     }
 
-    private fun replyToMessage(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun replyToMessage(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b); val x = text(b)
-        return action(q, "reply to ${who(t)}", t) { it.replyToMessage(t, n, x, timeOf(b)) }
+        return action(t) { it.replyToMessage(t, n, x, timeOf(b)) }
     }
 
-    private fun reactToMessage(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun reactToMessage(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b)
         val e = b.optString("emoji").trim()
         if (e.isEmpty()) throw BadRequest("missing_emoji")
         if (!EmojiBar.supported(e)) throw BadRequest("emoji_not_supported")
-        return action(q, "react in ${who(t)}", t) { it.reactToMessage(t, n, e, timeOf(b)) }
+        return action(t) { it.reactToMessage(t, n, e, timeOf(b)) }
     }
 
-    private fun editOutgoing(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun editOutgoing(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b); val x = text(b)
-        return action(q, "edit ${who(t)}", t) { it.editOutgoing(t, n, x, timeOf(b)) }
+        return action(t) { it.editOutgoing(t, n, x, timeOf(b)) }
     }
 
-    private fun deleteOutgoing(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun deleteOutgoing(b: JSONObject): ApiResponse {
         val t = contact(b); val n = needle(b)
         val forMe = b.optBoolean("for_me")
         val forMeOk = b.optBoolean("for_me_ok") || b.optBoolean("for_me") || b.optBoolean("for-me-ok")
-        return action(q, "delete in ${who(t)}", t) { it.deleteOutgoing(t, n, forMe, forMeOk, timeOf(b)) }
+        return action(t) { it.deleteOutgoing(t, n, forMe, forMeOk, timeOf(b)) }
     }
 
-    private fun forwardMessage(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun forwardMessage(b: JSONObject): ApiResponse {
         val from = contact(b, "from_contact"); val to = contact(b, "to_contact"); val n = needle(b)
-        return action(q, "forward to ${who(to)}", from, to, strictFrom = 1) { it.forwardMessage(from, n, to, timeOf(b)) }
+        return action(from, to, strictFrom = 1) { it.forwardMessage(from, n, to, timeOf(b)) }
     }
 
-    private fun archiveChat(q: Map<String, String>, b: JSONObject): ApiResponse {
+    private fun archiveChat(b: JSONObject): ApiResponse {
         val t = contact(b)
         val un = b.optBoolean("unarchive")
-        val phrase = if (un) "unarchive ${who(t)}" else "archive ${who(t)}"
-        return action(q, phrase, t) { it.archiveChat(t, un) }
+        return action(t) { it.archiveChat(t, un) }
     }
 
-    private fun finish(r: JSONObject): ApiResponse {
-        if (r.optBoolean("send_pressed") || r.optBoolean("action_pressed")) limiter.record()
+    /** Records a send only for routes that are in the rate limit. Reads and voice notes pass false. */
+    private fun finish(r: JSONObject, rateLimit: Boolean): ApiResponse {
+        if (rateLimit && (r.optBoolean("send_pressed") || r.optBoolean("action_pressed"))) limiter.record()
         return ApiResponse(httpStatus(r), r)
     }
 
-    /** A successful voice note is served as audio bytes. The JSON body keeps the metadata, not the base64. */
+    /**
+     * A successful voice note is also raw audio for the local port. The JSON object keeps
+     * audio_base64 so a relay, which journals [ApiResponse.body] and ignores [ApiResponse.bytes],
+     * still has the audio.
+     */
     private fun liftAudio(r: ApiResponse): ApiResponse {
         val b = r.body
         if (!b.has("audio_base64")) return r
         val raw = b.optString("audio_base64")
-        b.remove("audio_base64")
         if (!b.optBoolean("ok") || r.status != 200 || raw.isEmpty()) return r
         val bytes = try {
             Base64.getDecoder().decode(raw)

@@ -95,7 +95,7 @@ the voice bubble (index 0 is the newest on screen; `time` keeps only bubbles sho
 **Share**, and never taps **Forward** or **Send**. The share sheet must target wacr, which has an
 `ACTION_SEND` filter for `audio/*`. wacr copies that `content://` stream into its cache and answers with the
 bytes (`audio/ogg`, or whatever type WhatsApp sent) plus `X-Wacr-Time`, `X-Wacr-Duration`, `X-Wacr-Title`,
-`X-Wacr-Verified-By`, and `X-Wacr-Source` (`share`). A share that arrives when no voice-note call is waiting
+`X-Wacr-Verified-By`, `X-Wacr-Source` (`share`), `X-Wacr-Contact`, and `Content-Disposition`. A share that arrives when no voice-note call is waiting
 is ignored. If Share is not offered, or wacr is not in the sheet, and the process can already read
 `Android/media/<package>/WhatsApp/Media/WhatsApp Voice Notes/`, the newest file whose clock matches the
 bubble is used instead (`X-Wacr-Source: media_dir`). That folder is not readable without all-files access,
@@ -118,14 +118,21 @@ curl -s -H "Authorization: Bearer $TOKEN" -d '{"contact":"self","text":"test"}' 
 curl -s -D - -o note.ogg -H "Authorization: Bearer $TOKEN" "$PHONE/voice_note?contact=15550001111&index=0"
 ```
 
+The local port returns those bytes with `Content-Type` set to the mime type. A relayed `GET /voice_note`
+is the same route through `ApiRouter.handle`, and the posted JSON keeps `audio_base64` along with `ok`,
+`contact`, `transport`, `title`, `verified_by`, `time`, `duration`, `source`, and `mime`. If that result's
+canonical JSON is larger than 2 MiB, the phone posts `413` `{"ok":false,"error":"file_too_large"}` and
+no audio. The local port still serves a note up to 8 MiB.
+
 Errors: `401 unauthorized`, `400 title_not_supported` (chat names are not resolved, only numbers or
 `self`), `400 not_implemented` (non-PDF files, captions), `400 bad_limit` / `bad_index` / `bad_time` /
-`bad_wait_unlock` / `missing_contact` / `number_unknown`,
+`missing_contact` / `number_unknown`,
 `404 unknown_chat_key`, `501` (backend without message actions), `403 target_not_allowed`, `409 LIVE_CALL`,
-`409 screen_off` (display asleep), `409 screen_locked` (keyguard up). A UI action waits for an unlock
-before returning those two; see Safety. `409 background_start_blocked` means the phone was unlocked but
-WhatsApp never reached the foreground; on MIUI allow **Display pop-up windows while running in the background**
-for wacr. A timed-out unlock wait adds `waited_s`.
+`409 screen_off` (display asleep), `409 screen_locked` (keyguard up). Those two are immediate: the body
+is only `ok` and `error`, and WhatsApp is not opened. An asleep display is `screen_off` even when the
+keyguard is also up. `409 background_start_blocked` means the screen gate already passed but WhatsApp
+never reached the foreground; on MIUI allow **Display pop-up windows while running in the background**
+for wacr.
 `429 SEND_TOO_SOON` / `DAILY_CAP` / `SEND_IN_PROGRESS` with `retry_after_s`, `502` when WhatsApp did
 not confirm the send. A send that cannot prove it opened the intended chat returns `chat_not_verified`.
 A voice note that is not on screen is `no_voice_note`; Share missing is `share_unavailable`; a share that
@@ -151,7 +158,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   "http://127.0.0.1:8787/v1/commands/cmd-send-0001?wait=25"
 ```
 
-Voice notes are still not a route. Regenerating the API token does not update a relay that is already running; polls stay unauthorized until `WACR_RELAY_TOKEN` matches.
+Regenerating the API token does not update a relay that is already running; polls stay unauthorized until `WACR_RELAY_TOKEN` matches.
 
 ## Safety
 
@@ -161,21 +168,17 @@ Voice notes are still not a route. Regenerating the API token does not update a 
   holds a call audio mode (catches WhatsApp and other VoIP calls). It is checked before opening the chat
   and again right before tapping Send. No phone-state permission = busy. A second UI action while one is
   still in flight is refused (`SEND_IN_PROGRESS`). `/read_chat` and `/voice_note` use that same lock.
-- **Screen.** Sends, message actions, a launching scrape, `/read_chat`, and `/voice_note` wait when
-  `PowerManager.isInteractive` is false (`screen_off`) or `KeyguardManager.isKeyguardLocked` is true
-  (`screen_locked`). wacr posts a high-priority notification on the channel **wacr needs unlock**
-  (`VISIBILITY_PUBLIC`, so it shows on the lock screen): "wacr needs the phone unlocked to send 1555…".
-  A full-screen intent turns the screen on when the system allows it. The call then waits for
-  `ACTION_USER_PRESENT` or for the keyguard to clear, up to `wait_unlock` seconds (default 60, range
-  0–120). `wait_unlock=0` fails immediately, which is what a launching `/scrape_chat_list` always does.
-  Nothing is opened during the wait. When the phone is usable the action continues. On timeout the same
-  409 is returned with `waited_s`. If WhatsApp still never comes to the foreground once the phone is
-  already unlocked, the error is `background_start_blocked` and wacr does not keep waiting.
-  Notification quick reply (`POST /reply`) does not open the WhatsApp UI, so it does not wait.
+- **Screen.** Sends, message actions, a launching scrape, `/read_chat`, and `/voice_note` return 409
+  immediately when `PowerManager.isInteractive` is false (`screen_off`) or `KeyguardManager.isKeyguardLocked`
+  is true (`screen_locked`). The body is only `ok` and `error`. An asleep display is `screen_off` even
+  if the keyguard is also up. Nothing is opened, and the backend is not called. A client `wait_unlock`
+  value is ignored. If the phone is already awake and unlocked but WhatsApp never reaches the foreground,
+  the error is `background_start_blocked`. Its detail is exactly
+  `WhatsApp never reached the foreground. On MIUI, allow "Display pop-up windows while running in the background" for wacr.`
+  Notification quick reply (`POST /reply`) does not open the WhatsApp UI, so it has no screen gate.
 - **Slow by default.** At least 90 s between sends (floor 10 s) and 30 sends a day. Quick replies and
-  message actions count. `/read_chat` and `/voice_note` do not. Time spent waiting for an unlock is not
-  a send and does not start the gap. WhatsApp restricts accounts that look automated, and repeated
-  restrictions can end in a ban.
+  message actions count. `/read_chat` and `/voice_note` do not, even if a backend result says a button
+  was pressed. WhatsApp restricts accounts that look automated, and repeated restrictions can end in a ban.
 - **Allowlist.** Set *Allowed numbers* to pin who may receive anything, including notification
   replies (the chat's number must match; a name with no digits is refused). `self` is always allowed
   for `/send_to_contact`.
@@ -194,8 +197,8 @@ Voice notes are still not a route. Regenerating the API token does not update a 
   versions. When a send fails with `chat_not_opened` / `no_send_button`, check the ids first.
 - Notifications only exist for chats that notify: muted chats and the chat you have open do not show up.
 - Only the newest message's tick is read, and only if the tick list changed after Send.
-- A locked or asleep phone does not open WhatsApp until it is unlocked, or until `wait_unlock` expires
-  (`screen_locked` / `screen_off`, with `waited_s`). `wait_unlock=0` skips the prompt.
+- The screen must be on and unlocked for anything that opens WhatsApp. A locked or asleep phone returns
+  `screen_locked` or `screen_off` immediately.
 - The `jid` extra for PDFs is undocumented WhatsApp behaviour and may stop working.
 - Android may still kill the listener on aggressive OEM builds. A watchdog asks for a rebind every 30 s.
 
