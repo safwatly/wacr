@@ -13,7 +13,9 @@ object Payload {
                     .put("who", c.who)
                     .put("preview", c.preview)
                     .put("unread", c.unread)
-                    .put("muted", false),
+                    .put("muted", false)
+                    .put("number", c.number ?: JSONObject.NULL)
+                    .put("jid", c.jid ?: JSONObject.NULL),
             )
         }
         return JSONObject().put("event", "unread").put("chats", arr)
@@ -33,6 +35,8 @@ object Payload {
         .put("pkg", c.pkg)
         .put("last_time", c.lastTime)
         .put("can_reply", c.canReply)
+        .put("number", c.number ?: JSONObject.NULL)
+        .put("jid", c.jid ?: JSONObject.NULL)
         .put(
             "messages",
             JSONArray().apply {

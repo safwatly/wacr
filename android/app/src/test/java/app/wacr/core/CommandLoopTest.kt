@@ -45,6 +45,27 @@ class CommandLoopTest {
             return JSONObject().put("ok", true).put("send_pressed", true)
         }
         override fun replyWho(chatKey: String): String? = "15550001111"
+        override fun findChat(chatKey: String): ChatUpdate? = null
+        var readResult: JSONObject = JSONObject().put("ok", true).put("messages", JSONArray())
+        override fun readChat(target: Target, limit: Int): JSONObject {
+            calls += "read:$target:$limit"
+            return JSONObject(readResult.toString())
+        }
+        var voiceResult: JSONObject = JSONObject()
+            .put("ok", true)
+            .put("contact", "15550001111")
+            .put("transport", "android-app")
+            .put("title", "Alice")
+            .put("verified_by", "fresh_open")
+            .put("time", "19:41")
+            .put("duration", "0:12")
+            .put("source", "share")
+            .put("mime", "audio/ogg")
+            .put("audio_base64", "AQIDBA==")
+        override fun voiceNote(target: Target, index: Int, time: String?): JSONObject {
+            calls += "voice:$target:$index:${time ?: ""}"
+            return JSONObject(voiceResult.toString())
+        }
     }
 
     private class ScriptTransport : CommandTransport {
@@ -70,9 +91,10 @@ class CommandLoopTest {
         backend: Backend,
         tokenProvider: () -> String = { token },
         now: () -> Long = { 5_000_000L },
+        screen: ScreenProbe = ScreenProbe { ScreenSnapshot(true, false) },
     ): ApiRouter {
         val limiter = RateLimiter(MemoryRateStore(), { 90 }, { 30 }, now, ZoneOffset.UTC)
-        return ApiRouter(tokenProvider, backend, { null }, limiter, { emptyList() })
+        return ApiRouter(tokenProvider, backend, { null }, limiter, { emptyList() }, screen)
     }
 
     private fun loop(
@@ -86,11 +108,12 @@ class CommandLoopTest {
         onStatus: (String) -> Unit = {},
         now: () -> Long = { 5_000_000L },
         random: () -> Double = { 0.0 },
+        screen: ScreenProbe = ScreenProbe { ScreenSnapshot(true, false) },
     ): CommandLoop {
         return CommandLoop(
             baseUrl,
             tokenProvider,
-            router(backend, tokenProvider, now),
+            router(backend, tokenProvider, now, screen),
             transport,
             journal,
             onStatus,
@@ -433,6 +456,111 @@ class CommandLoopTest {
         }
     }
 
+    @Test fun relayPostsReadChatThroughTheRouter() {
+        val fake = Fake()
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        var screen = ScreenSnapshot(interactive = true, keyguardLocked = true)
+        val locked = polled(
+            "cmd-read-0001", "GET", "/read_chat", """{"contact":"15550001111"}""", "null",
+        )
+        val open = polled(
+            "cmd-read-0002", "GET", "/read_chat", """{"contact":"15550001111","limit":"10"}""", "null",
+        )
+        var polls = 0
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                val payload = if (polls == 0) locked else open
+                polls += 1
+                TransportResponse(200, payload)
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"state":"done"}""")
+            }
+        }
+        val cmd = loop(fake, transport, screen = { screen })
+        cmd.runOnce()
+        assertTrue(fake.calls.isEmpty())
+        val refused = JSONObject(posts.single())
+        assertEquals(409, refused.getInt("status"))
+        val refusedBody = refused.getJSONObject("body")
+        assertEquals(setOf("ok", "error"), keysOf(refusedBody))
+        assertFalse(refusedBody.getBoolean("ok"))
+        assertEquals("screen_locked", refusedBody.getString("error"))
+
+        screen = ScreenSnapshot(true, false)
+        cmd.runOnce()
+        assertEquals(listOf("read:Number(digits=15550001111):10"), fake.calls.toList())
+        val ok = JSONObject(posts[1])
+        assertEquals(200, ok.getInt("status"))
+        assertTrue(ok.getJSONObject("body").getBoolean("ok"))
+        assertEquals(0, ok.getJSONObject("body").getJSONArray("messages").length())
+    }
+
+    @Test fun relayKeepsVoiceAudioAndRefusesAnOversizedBody() {
+        val fake = Fake()
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        val small = polled(
+            "cmd-voice-0001", "GET", "/voice_note", """{"contact":"15550001111","index":"0"}""", "null",
+        )
+        val huge = polled(
+            "cmd-voice-0002", "GET", "/voice_note", """{"contact":"15550001111"}""", "null",
+        )
+        var polls = 0
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                val payload = if (polls == 0) small else huge
+                polls += 1
+                TransportResponse(200, payload)
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"state":"done"}""")
+            }
+        }
+        val cmd = loop(fake, transport)
+        cmd.runOnce()
+        assertEquals(listOf("voice:Number(digits=15550001111):0:"), fake.calls.toList())
+        val posted = JSONObject(posts.single())
+        assertEquals(200, posted.getInt("status"))
+        val body = posted.getJSONObject("body")
+        assertTrue(body.has("audio_base64"))
+        assertEquals(fake.voiceResult.getString("audio_base64"), body.getString("audio_base64"))
+        assertEquals("audio/ogg", body.getString("mime"))
+
+        fake.voiceResult = JSONObject(fake.voiceResult.toString()).put("audio_base64", "A".repeat(2_100_000))
+        cmd.runOnce()
+        val big = JSONObject(posts[1])
+        assertEquals(413, big.getInt("status"))
+        val bigBody = big.getJSONObject("body")
+        assertEquals(setOf("ok", "error"), keysOf(bigBody))
+        assertFalse(bigBody.getBoolean("ok"))
+        assertEquals("file_too_large", bigBody.getString("error"))
+        assertFalse(bigBody.has("audio_base64"))
+    }
+
+    @Test fun relayedHealthIncludesScreenFlags() {
+        val fake = Fake()
+        val transport = ScriptTransport()
+        val posts = mutableListOf<String>()
+        transport.onRequest = { method, _, body ->
+            if (method == "GET") {
+                TransportResponse(200, polled("cmd-hlth-0001", "GET", "/health", "{}", "null"))
+            } else {
+                posts += body ?: ""
+                TransportResponse(200, """{"v":1,"state":"done"}""")
+            }
+        }
+        val cmd = loop(fake, transport, screen = { ScreenSnapshot(interactive = false, keyguardLocked = true) })
+        cmd.runOnce()
+        val posted = JSONObject(posts.single())
+        assertEquals(200, posted.getInt("status"))
+        val body = posted.getJSONObject("body")
+        assertFalse(body.getBoolean("screen_interactive"))
+        assertTrue(body.getBoolean("keyguard_locked"))
+        assertTrue(fake.calls.isEmpty())
+    }
+
     @Test fun relayUrlNormalize() {
         assertEquals("http://127.0.0.1:8787", RelayUrl.normalize("http://127.0.0.1:8787"))
         assertEquals("https://example.com/wacr", RelayUrl.normalize("https://example.com/wacr"))
@@ -442,7 +570,11 @@ class CommandLoopTest {
     }
 
     private fun polledCommand(id: String, text: String = "hello"): String {
-        return """{"v":1,"command":{"v":1,"id":"$id","method":"POST","path":"/send_to_contact","query":{},"body":{"contact":"15550001111","text":"$text"},"lease_s":240,"attempt":1}}"""
+        return polled(id, "POST", "/send_to_contact", "{}", """{"contact":"15550001111","text":"$text"}""")
+    }
+
+    private fun polled(id: String, method: String, path: String, query: String, body: String): String {
+        return """{"v":1,"command":{"v":1,"id":"$id","method":"$method","path":"$path","query":$query,"body":$body,"lease_s":240,"attempt":1}}"""
     }
 
     private fun runResultAckCase(status: Int, responseBody: String, expectAck: Boolean) {

@@ -13,6 +13,7 @@ import app.wacr.core.EmojiBar
 import app.wacr.core.LocateResult
 import app.wacr.core.MessageFinder
 import app.wacr.core.MessageRef
+import app.wacr.core.ScreenGate
 import app.wacr.core.Target
 import app.wacr.core.TickParser
 import app.wacr.core.UiNode
@@ -70,7 +71,8 @@ class ActionDriver(
         return try {
             f(c, digits).put("elapsed_ms", SystemClock.elapsedRealtime() - t0)
         } finally {
-            svc.home()
+            // A blocked background start never brought WhatsApp up; don't press Home on whatever is in front.
+            if (c.out.optString("error") != "background_start_blocked") svc.home()
         }
     }
 
@@ -78,23 +80,45 @@ class ActionDriver(
 
     private fun snap(svc: WaAccessibilityService): UiNode? = if (svc.rootPackage() == pkg) svc.snapshot() else null
 
-    private fun openChat(c: Ctx, target: Target, digits: String): Boolean {
+    /** null when the intended chat is open. Otherwise an error code; nothing was typed. */
+    private fun openChat(c: Ctx, target: Target, digits: String): String? {
         val svc = c.svc
         val before = svc.conversationHeader(pkg)
+        var sawWa = false
+        var sawHeader = false
         ctx.startActivity(
             Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$digits")).setPackage(pkg)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
         )
         val ok = waitFor(12_000) {
+            if (svc.rootPackage() == pkg) sawWa = true else return@waitFor null
             val root = snap(svc) ?: return@waitFor null
             val inChat = root.walk().any { it.shortId == "entry" } && root.walk().any { it.shortId == "list" }
             if (!inChat) return@waitFor null
             val header = root.walk().firstOrNull { it.shortId == "conversation_contact_name" }
             val status = root.walk().firstOrNull { it.shortId == "conversation_contact_status" }?.text
             val h = header?.text?.ifEmpty { header.desc }
-            ChatMatch.openedIntended(h, status, target, selfDigits(), before)
+            val verdict = ChatMatch.openedIntended(h, status, target, selfDigits(), before)
+            if (verdict == true) return@waitFor true
+            if (!h.isNullOrBlank()) sawHeader = true
+            null
         }
-        return ok == true
+        return when {
+            ok == true -> null
+            !sawWa -> "background_start_blocked"
+            sawHeader -> "chat_not_verified"
+            else -> "chat_not_opened"
+        }
+    }
+
+    /** Map an [openChat] / launch error onto the response. Background-blocked leaves the current app alone. */
+    private fun openFailure(c: Ctx, err: String?): JSONObject? {
+        if (err == null) return null
+        if (err == "background_start_blocked") {
+            c.out.put("detail", ScreenGate.BACKGROUND_HINT)
+            return c.out.put("ok", false).put("error", err)
+        }
+        return fail(c, err)
     }
 
     private fun findAt(svc: WaAccessibilityService, id: String): AccessibilityNodeInfo? = svc.findById("$pkg:id/$id")
@@ -216,7 +240,7 @@ class ActionDriver(
         act("reply_to_message", target) { c, digits ->
             c.out.put("needle", needle).put("text", text)
             guarded(c) {
-                if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
+                openFailure(c, openChat(c, target, digits))?.let { return@guarded it }
                 if (selectMessage(c, needle, null, time) == null) return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.REPLY)) return@guarded fail(c, "reply_button_not_found")
                 waitFor(3_000) { if (snap(c.svc)?.walk()?.any { it.shortId == "entry" } == true) true else null }
@@ -246,7 +270,7 @@ class ActionDriver(
                 ?: return@act c.out.put("ok", false).put("error", "emoji_not_supported")
                     .put("detail", "quick reactions only: " + EmojiBar.ORDER.joinToString(" "))
             guarded(c) {
-                if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
+                openFailure(c, openChat(c, target, digits))?.let { return@guarded it }
                 val m = selectMessage(c, needle, null, time) ?: return@guarded failSelect(c)
                 pause(600)
                 relay.guard.busyReason()?.let { throw LiveCall(it) }
@@ -286,7 +310,7 @@ class ActionDriver(
         act("edit_outgoing", target) { c, digits ->
             c.out.put("needle", needle).put("text", text)
             guarded(c) {
-                if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
+                openFailure(c, openChat(c, target, digits))?.let { return@guarded it }
                 if (selectMessage(c, needle, true, time) == null) return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.EDIT)) {
                     return@guarded fail(c, "edit_not_available", "only your own messages younger than about 15 minutes can be edited")
@@ -313,7 +337,7 @@ class ActionDriver(
         act("delete_outgoing", target) { c, digits ->
             c.out.put("needle", needle)
             guarded(c) {
-                if (!openChat(c, target, digits)) return@guarded fail(c, "chat_not_opened")
+                openFailure(c, openChat(c, target, digits))?.let { return@guarded it }
                 val m = selectMessage(c, needle, if (forMe) null else true, time) ?: return@guarded failSelect(c)
                 if (!clickLabel(c.svc, ActionLabels.DELETE)) return@guarded fail(c, "delete_button_not_found")
                 val dialog = waitFor(4_000) { dialogButtons(c.svc).takeIf { it.isNotEmpty() } }
@@ -364,7 +388,7 @@ class ActionDriver(
                 .put("to_contact", if (to is Target.Self) "self" else (to as Target.Number).digits)
             val toDigits = digitsFor(to) ?: return@act c.out.put("ok", false).put("error", "self_number_not_set")
             guarded(c) {
-                if (!openChat(c, from, digits)) return@guarded fail(c, "chat_not_opened")
+                openFailure(c, openChat(c, from, digits))?.let { return@guarded it }
                 val fromTitle = snap(c.svc)?.walk()?.firstOrNull { it.shortId == "conversation_contact_name" }
                     ?.let { it.text.ifEmpty { it.desc } }
                 val countBefore = snap(c.svc)?.let { MessageFinder.count(it, needle) } ?: 0
@@ -453,7 +477,7 @@ class ActionDriver(
     override fun archiveChat(target: Target, unarchive: Boolean): JSONObject =
         act(if (unarchive) "unarchive_chat" else "archive_chat", target) { c, _ ->
             guarded(c) {
-                if (!toChatList(c.svc)) return@guarded fail(c, "chat_list_not_reached")
+                openFailure(c, toChatList(c.svc))?.let { return@guarded it }
                 if (unarchive && !openArchived(c.svc)) return@guarded fail(c, "archived_list_not_found")
                 val row = waitFor(5_000) { chatRow(snap(c.svc), target) }
                     ?: return@guarded fail(c, if (unarchive) "chat_not_in_archive" else "chat_not_in_list")
@@ -515,24 +539,27 @@ class ActionDriver(
         return ((r.left + r.right) / 2) to ((r.top + r.bottom) / 2)
     }
 
-    private fun toChatList(svc: WaAccessibilityService): Boolean {
+    /** null when the chat list is in front. */
+    private fun toChatList(svc: WaAccessibilityService): String? {
+        var sawWa = svc.rootPackage() == pkg
         for (i in 0..6) {
             val root = snap(svc)
-            if (root != null && root.walk().any { it.shortId == "conversations_row_contact_name" || it.shortId == "fab" } &&
+            if (root != null && svc.rootPackage() == pkg &&
+                root.walk().any { it.shortId == "conversations_row_contact_name" || it.shortId == "fab" } &&
                 root.walk().none { it.shortId == "action_mode_bar" }
-            ) return true
-            if (root == null) {
-                ctx.startActivity(
-                    ctx.packageManager.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        ?: return false,
-                )
-                pause(2000)
+            ) return null
+            if (root == null || svc.rootPackage() != pkg) {
+                val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ?: return "wa_not_installed"
+                ctx.startActivity(intent)
+                val front = waitFor(8_000) { if (svc.rootPackage() == pkg) true else null }
+                if (front == true) sawWa = true else if (!sawWa) return "background_start_blocked"
                 continue
             }
             svc.back()
             pause(900)
         }
-        return false
+        return if (sawWa) "chat_list_not_reached" else "background_start_blocked"
     }
 
     private fun openArchived(svc: WaAccessibilityService): Boolean {

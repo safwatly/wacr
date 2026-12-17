@@ -32,11 +32,15 @@ class ActionRoutingTest {
         }
         override fun forwardMessage(from: Target, needle: String, to: Target, time: String?): JSONObject { calls += "forward:${from.s()}:$needle:${to.s()}"; return result }
         override fun archiveChat(target: Target, unarchive: Boolean): JSONObject { calls += "archive:${target.s()}:$unarchive"; return result }
+        override fun findChat(chatKey: String): ChatUpdate? = null
+        override fun readChat(target: Target, limit: Int) = JSONObject().put("ok", true)
     }
+
+    private var screen = ScreenSnapshot(true, false)
 
     private val fake = Fake()
     private val limiter = RateLimiter(MemoryRateStore(), { 90 }, { 3 }, { now }, ZoneOffset.UTC)
-    private val router = ApiRouter({ token }, fake, { busy }, limiter, { allow })
+    private val router = ApiRouter({ token }, fake, { busy }, limiter, { allow }, { screen })
 
     private fun post(path: String, body: String, a: String? = auth) = router.handle("POST", path, emptyMap(), a, body)
 
@@ -106,6 +110,22 @@ class ActionRoutingTest {
         assertEquals(403, post("/forward_message", body).status)
     }
 
+    @Test fun lockedScreenBlocksActionsBeforeTheBackend() {
+        screen = ScreenSnapshot(true, true)
+        val r = post("/react_to_message", self)
+        assertEquals(409, r.status)
+        assertEquals("screen_locked", r.body.getString("error"))
+        assertTrue(fake.calls.isEmpty())
+    }
+
+    @Test fun backgroundStartBlockedDoesNotConsumeTheBudget() {
+        fake.result = JSONObject().put("ok", false).put("error", "background_start_blocked")
+        val r = post("/archive_chat", """{"contact":"self"}""")
+        assertEquals(409, r.status)
+        fake.result = JSONObject().put("ok", true).put("action_pressed", true)
+        assertEquals(200, post("/archive_chat", """{"contact":"self"}""").status)
+    }
+
     @Test fun callGuardBlocksActions() {
         busy = "call_state=2"
         val r = post("/react_to_message", self)
@@ -140,6 +160,8 @@ class ActionRoutingTest {
             override fun notifications() = JSONObject()
             override fun reply(chatKey: String, text: String) = JSONObject()
             override fun replyWho(chatKey: String): String? = null
+            override fun findChat(chatKey: String): ChatUpdate? = null
+            override fun readChat(target: Target, limit: Int) = JSONObject()
         }
         val r = ApiRouter({ token }, plain, { null }, limiter, { allow }).handle("POST", "/archive_chat", emptyMap(), auth, """{"contact":"self"}""")
         assertEquals(501, r.status)

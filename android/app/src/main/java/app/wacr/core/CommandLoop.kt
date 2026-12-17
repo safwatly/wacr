@@ -1,5 +1,6 @@
 package app.wacr.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.security.MessageDigest
@@ -100,7 +101,8 @@ class CommandLoop(
             existing == null || existing.specHash != cmd.specHash -> {
                 journal.begin(cmd.id, cmd.specHash)
                 val resp = router.handle(cmd.method, cmd.path, cmd.query, "Bearer " + token(), cmd.bodyString)
-                journal.finish(cmd.id, resp.status, resp.body.toString())
+                val (status, body) = relayResult(cmd.path, resp)
+                journal.finish(cmd.id, status, body)
             }
             existing.phase == "started" -> {
                 val lost = JSONObject().put("ok", false).put("error", "execution_lost")
@@ -134,6 +136,85 @@ class CommandLoop(
         val root = JSONObject(resp.body)
         if (root.isNull("command")) return null
         return parseCommand(root.getJSONObject("command"))
+    }
+
+    /**
+     * relay.py rejects a result body whose canonical JSON exceeds 2 MiB and the phone does not ack
+     * that, so it would retry forever. A voice note keeps audio_base64 in the JSON. When that
+     * canonical form is over the limit, post file_too_large instead. This is not a second dispatcher:
+     * [ApiRouter.handle] already ran.
+     */
+    private fun relayResult(path: String, resp: ApiResponse): Pair<Int, String> {
+        val voice = path.trimEnd('/').ifEmpty { "/" } == "/voice_note"
+        if (voice && canonicalJson(resp.body).toByteArray(Charsets.UTF_8).size > RELAY_RESULT_MAX) {
+            val small = JSONObject().put("ok", false).put("error", "file_too_large")
+            return 413 to small.toString()
+        }
+        return resp.status to resp.body.toString()
+    }
+
+    /** Same bytes as Python json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False). */
+    private fun canonicalJson(value: Any?): String = buildString { appendCanon(value) }
+
+    private fun StringBuilder.appendCanon(value: Any?) {
+        when {
+            value == null || value === JSONObject.NULL -> append("null")
+            value is JSONObject -> {
+                append('{')
+                val keys = ArrayList<String>()
+                val it = value.keys()
+                while (it.hasNext()) keys.add(it.next())
+                keys.sort()
+                for ((i, key) in keys.withIndex()) {
+                    if (i > 0) append(',')
+                    appendCanon(key)
+                    append(':')
+                    appendCanon(value.get(key))
+                }
+                append('}')
+            }
+            value is JSONArray -> {
+                append('[')
+                for (i in 0 until value.length()) {
+                    if (i > 0) append(',')
+                    appendCanon(value.get(i))
+                }
+                append(']')
+            }
+            value is String -> appendJsonString(value)
+            value is Boolean -> append(if (value) "true" else "false")
+            value is Int || value is Long -> append(value.toString())
+            value is Double -> {
+                val asLong = value.toLong()
+                if (!value.isNaN() && !value.isInfinite() && value == asLong.toDouble()) append(asLong)
+                else append(JSONObject.numberToString(value))
+            }
+            value is Float -> appendCanon(value.toDouble())
+            value is Number -> append(value.toString())
+            else -> appendJsonString(value.toString())
+        }
+    }
+
+    private fun StringBuilder.appendJsonString(s: String) {
+        append('"')
+        for (ch in s) {
+            when (ch) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) {
+                    append("\\u")
+                    append(ch.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        append('"')
     }
 
     private fun postResult(auth: String, row: JournalRow): Int {
@@ -225,5 +306,6 @@ class CommandLoop(
         const val CONNECT_MS = 10_000
         const val RESULT_READ_MS = 20_000
         const val EMPTY_URL_SLEEP_MS = 5_000L
+        const val RELAY_RESULT_MAX = 2 * 1024 * 1024
     }
 }
