@@ -95,7 +95,8 @@ the voice bubble (index 0 is the newest on screen; `time` keeps only bubbles sho
 **Share**, and never taps **Forward** or **Send**. The share sheet must target wacr, which has an
 `ACTION_SEND` filter for `audio/*`. If the sheet opens collapsed and wacr is below the fold, wacr expands
 or scrolls that sheet (stock Android and MIUI/OEM) until the wacr row is on screen, then taps only that
-row. Expand and scroll are bounded; if wacr is still missing after that, the call fails with
+row. Sideways swipes are used only when the sheet has no Personal/Work tabs, so a work-profile pager is
+not flipped. Expand and scroll are bounded; if wacr is still missing after that, the call fails with
 `share_unavailable`. wacr copies that `content://` stream into its cache and answers with the
 bytes (`audio/ogg`, or whatever type WhatsApp sent) plus `X-Wacr-Time`, `X-Wacr-Duration`, `X-Wacr-Title`,
 `X-Wacr-Verified-By`, `X-Wacr-Source` (`share`), `X-Wacr-Contact`, and `Content-Disposition`. A share that arrives when no voice-note call is waiting

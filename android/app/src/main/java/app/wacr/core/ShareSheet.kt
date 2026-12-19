@@ -142,9 +142,11 @@ object ShareSheet {
     private fun isWorkTab(n: UiNode): Boolean =
         labelOf(n) in WORK_LABELS || ActionLabels.norm(n.desc).substringBefore(",").trim() in WORK_LABELS
 
-    /** The chooser shows Personal/Work profile tabs (a work profile exists on this phone). */
+    /**
+     * The chooser shows Personal/Work profile tabs. AOSP always inflates [profile_pager],
+     * even with no work profile, so the pager id alone is not enough.
+     */
     fun hasProfileTabs(root: UiNode): Boolean {
-        if (root.walk().any { it.shortId in PROFILE_PAGER_IDS }) return true
         val nodes = root.walk().toList()
         return nodes.any { isPersonalTab(it) } && nodes.any { isWorkTab(it) }
     }

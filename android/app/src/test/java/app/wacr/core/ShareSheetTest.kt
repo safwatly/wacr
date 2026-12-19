@@ -240,6 +240,36 @@ class ShareSheetTest {
         assertTrue(ShareSheet.hasProfileTabs(profiledSheet(personalSelected = true)))
         val plain = n(kids = arrayOf(app("Drive", 40, 1500), app("wacr", 240, 1500)))
         assertFalse(ShareSheet.hasProfileTabs(plain))
+        val pagerOnly = n(
+            id = "android:id/contentPanel",
+            kids = arrayOf(
+                n(
+                    id = "android:id/profile_pager",
+                    className = "com.android.internal.app.ResolverViewPager",
+                    kids = arrayOf(app("Drive", 40, 1500), app("Files", 240, 1500)),
+                ),
+            ),
+        )
+        assertFalse(ShareSheet.hasProfileTabs(pagerOnly))
+    }
+
+    @Test fun pagerWithoutWorkTabsStillPlansSidewaysSwipe() {
+        val row = n(
+            id = "android:id/profile_pager",
+            className = "com.android.internal.app.ResolverViewPager",
+            top = 1600, bottom = 1880, left = 0, right = 1080, scrollable = true,
+            kids = arrayOf(
+                app("WhatsApp", 20, 1640),
+                app("Gallery", 220, 1640),
+                app("Drive", 420, 1640),
+                app("Files", 620, 1640),
+            ),
+        )
+        val swipe = ShareSheet.planReveal(row, screen, attempt = 2, handleTapped = true, expandTapped = true)
+        assertTrue(swipe is ShareReveal.Swipe)
+        swipe as ShareReveal.Swipe
+        assertTrue(swipe.x1 > swipe.x2)
+        assertEquals(swipe.y1, swipe.y2)
     }
 
     @Test fun profiledSheetNeverPlansSidewaysSwipe() {
