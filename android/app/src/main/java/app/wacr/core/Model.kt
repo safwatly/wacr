@@ -60,6 +60,8 @@ data class UiNode(
     val children: List<UiNode> = emptyList(),
     val left: Int = 0,
     val right: Int = 0,
+    val scrollable: Boolean = false,
+    val visible: Boolean = true,
 ) {
     fun walk(): Sequence<UiNode> = sequence {
         yield(this@UiNode)
