@@ -9,13 +9,15 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import app.wacr.core.ShareSheet
 import app.wacr.core.UiNode
 import app.wacr.core.WA_PKGS
 
 /**
  * Only reads the screen and taps when the local API asks for a send, a chat read, a voice note, or a chat-list read.
  * It does nothing on its own in response to events. A read never types and never taps Send.
- * [tapAt] is the one gesture that can land outside WhatsApp, and only on the wacr share target.
+ * [tapAt], [swipeShare], and [revealShareSheet] can land outside WhatsApp, and only while a voice-note
+ * share sheet is open. They never tap another app or Send.
  */
 class WaAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
@@ -50,7 +52,13 @@ class WaAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun convert(n: AccessibilityNodeInfo, depth: Int, count: IntArray, max: Int): UiNode {
+    private fun convert(
+        n: AccessibilityNodeInfo,
+        depth: Int,
+        count: IntArray,
+        max: Int,
+        parentSelected: Boolean = false,
+    ): UiNode {
         count[0]++
         val r = Rect()
         n.getBoundsInScreen(r)
@@ -60,7 +68,7 @@ class WaAccessibilityService : AccessibilityService() {
                 if (count[0] >= max) break
                 val c = n.getChild(i) ?: continue
                 try {
-                    kids.add(convert(c, depth + 1, count, max))
+                    kids.add(convert(c, depth + 1, count, max, parentSelected || n.isSelected || n.isChecked))
                 } finally {
                     recycleQuietly(c)
                 }
@@ -76,7 +84,41 @@ class WaAccessibilityService : AccessibilityService() {
             children = kids,
             left = r.left,
             right = r.right,
+            scrollable = n.isScrollable,
+            visible = n.isVisibleToUser,
+            selected = parentSelected || n.isSelected || n.isChecked,
+            className = n.className?.toString().orEmpty(),
         )
+    }
+
+    /**
+     * Snapshot the share sheet when it is a separate window. Falls back to the active window.
+     * WhatsApp and wacr windows are skipped so a collapsed sheet behind them is still found.
+     */
+    fun shareSurface(selfPackage: String = ShareSheet.SELF_PACKAGE): Pair<String?, UiNode?> {
+        val wins = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (!wins.isNullOrEmpty()) {
+            var fallback: Pair<String?, UiNode?>? = null
+            for (w in wins) {
+                val root = w.root ?: continue
+                try {
+                    val pkg = root.packageName?.toString()
+                    if (pkg.isNullOrBlank() || pkg in WA_PKGS || pkg == selfPackage) continue
+                    val snap = convert(root, 0, intArrayOf(0), 4000)
+                    if (ShareSheet.looksLikeShareSheet(snap, pkg)) return pkg to snap
+                    if (pkg == "com.android.systemui" || pkg.contains("inputmethod")) continue
+                    if (fallback == null) fallback = pkg to snap
+                } finally {
+                    recycleQuietly(root)
+                }
+            }
+            if (fallback != null) return fallback
+        }
+        return rootPackage() to snapshot()
     }
 
     fun findById(fullId: String): AccessibilityNodeInfo? {
@@ -155,9 +197,15 @@ class WaAccessibilityService : AccessibilityService() {
         return gestureRaw(x, y, durationMs)
     }
 
-    private fun gestureRaw(x: Int, y: Int, durationMs: Long): Boolean {
-        if (x < 0 || y < 0) return false
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+    private fun gestureRaw(x: Int, y: Int, durationMs: Long): Boolean =
+        strokeRaw(x, y, x, y, durationMs)
+
+    private fun strokeRaw(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return false
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            if (x1 != x2 || y1 != y2) lineTo(x2.toFloat(), y2.toFloat())
+        }
         val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
         val done = CountDownLatch(1)
         var ok = false
@@ -176,9 +224,140 @@ class WaAccessibilityService : AccessibilityService() {
 
     /**
      * Tap outside WhatsApp. The voice-note flow uses this only after it has found a node labeled wacr
-     * in the share sheet. Every other tap goes through [tap], which stays inside WhatsApp.
+     * in the share sheet, or a drag handle / expand control on that sheet. Every other tap goes
+     * through [tap], which stays inside WhatsApp.
      */
     fun tapAt(x: Int, y: Int) = gestureRaw(x, y, 60)
+
+    /**
+     * Expand or scroll the share sheet. Refuses to swipe while WhatsApp is the only window,
+     * so a conversation cannot be scrolled by this path.
+     */
+    fun swipeShare(x1: Int, y1: Int, x2: Int, y2: Int, selfPackage: String = ShareSheet.SELF_PACKAGE): Boolean {
+        if (!shareSheetShowing(selfPackage)) return false
+        return strokeRaw(x1, y1, x2, y2, 280)
+    }
+
+    /**
+     * Ask the share drawer or its app list to expand or scroll. Uses accessibility actions only,
+     * and only on a window that is not WhatsApp.
+     */
+    fun revealShareSheet(selfPackage: String = ShareSheet.SELF_PACKAGE): Boolean {
+        if (!shareSheetShowing(selfPackage)) return false
+        val roots = shareRoots(selfPackage)
+        try {
+            val ordered = roots.sortedByDescending { scoreShareRoot(it) }
+            for (root in ordered) {
+                if (expandOrScroll(root)) return true
+            }
+            return false
+        } finally {
+            roots.forEach { recycleQuietly(it) }
+        }
+    }
+
+    fun shareSheetShowing(selfPackage: String = ShareSheet.SELF_PACKAGE): Boolean {
+        val pkg = shareSurface(selfPackage).first
+        return pkg != null && pkg !in WA_PKGS && pkg != selfPackage &&
+            pkg != "com.android.systemui" && !pkg.contains("inputmethod")
+    }
+
+    private fun shareRoots(selfPackage: String): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        val wins = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (!wins.isNullOrEmpty()) {
+            for (w in wins) {
+                val root = w.root ?: continue
+                val pkg = root.packageName?.toString()
+                if (pkg.isNullOrBlank() || pkg in WA_PKGS || pkg == selfPackage ||
+                    pkg == "com.android.systemui" || pkg.contains("inputmethod")
+                ) {
+                    recycleQuietly(root)
+                    continue
+                }
+                out.add(root)
+            }
+        }
+        if (out.isEmpty()) {
+            val root = rootInActiveWindow ?: return emptyList()
+            val pkg = root.packageName?.toString()
+            if (pkg.isNullOrBlank() || pkg in WA_PKGS || pkg == selfPackage) {
+                recycleQuietly(root)
+                return emptyList()
+            }
+            out.add(root)
+        }
+        return out
+    }
+
+    private fun scoreShareRoot(root: AccessibilityNodeInfo): Int {
+        val id = root.viewIdResourceName.orEmpty()
+        return if ("resolver" in id || "chooser" in id || "contentPanel" in id) 2 else 1
+    }
+
+    private fun expandOrScroll(root: AccessibilityNodeInfo): Boolean {
+        val obtained = ArrayList<AccessibilityNodeInfo>()
+        try {
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.add(root)
+            var seen = 0
+            val candidates = ArrayList<AccessibilityNodeInfo>()
+            while (stack.isNotEmpty() && seen < 3000) {
+                val n = stack.removeLast()
+                seen++
+                if (n.isScrollable || n.isVisibleToUser) candidates.add(n)
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let {
+                        obtained.add(it)
+                        stack.add(it)
+                    }
+                }
+            }
+            val ranked = candidates.sortedByDescending { n ->
+                val id = n.viewIdResourceName.orEmpty()
+                var score = 0
+                if (n.isScrollable) score += 4
+                if ("resolver" in id || "chooser" in id || "contentPanel" in id || "drag" in id) score += 3
+                score
+            }
+            for (n in ranked) {
+                // Never scroll the Personal/Work profile pager or any horizontal pager.
+                if (ShareSheet.isHorizontalPager(n.viewIdResourceName.orEmpty(), n.className?.toString().orEmpty())) continue
+                if (n.performAction(AccessibilityNodeInfo.ACTION_EXPAND)) return true
+                if (n.isScrollable && !scrollsHorizontally(n) &&
+                    n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                ) return true
+            }
+            return false
+        } finally {
+            obtained.forEach { recycleQuietly(it) }
+        }
+    }
+
+    /** A scrollable whose items sit side by side (a row or pager) rather than stacked vertically. */
+    private fun scrollsHorizontally(n: AccessibilityNodeInfo): Boolean {
+        val info = n.collectionInfo
+        if (info != null && info.columnCount > 1 && info.rowCount <= 1) return true
+        val rects = ArrayList<android.graphics.Rect>()
+        for (i in 0 until minOf(n.childCount, 12)) {
+            val c = n.getChild(i) ?: continue
+            try {
+                val r = android.graphics.Rect()
+                c.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) rects.add(r)
+            } finally {
+                recycleQuietly(c)
+            }
+        }
+        if (rects.size < 2) return false
+        val sameRow = rects.zipWithNext().all { (a, b) -> a.top < b.bottom && b.top < a.bottom && (a.left != b.left) }
+        return sameRow
+    }
+
     fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
 
     /** First visible node matching [pred]; the caller recycles it. Does not recycle the returned node. */

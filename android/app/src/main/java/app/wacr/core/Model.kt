@@ -60,6 +60,12 @@ data class UiNode(
     val children: List<UiNode> = emptyList(),
     val left: Int = 0,
     val right: Int = 0,
+    val scrollable: Boolean = false,
+    val visible: Boolean = true,
+    /** Selected, or inside a selected ancestor (for example the active Personal/Work tab). */
+    val selected: Boolean = false,
+    /** View class name, e.g. "androidx.viewpager.widget.ViewPager". */
+    val className: String = "",
 ) {
     fun walk(): Sequence<UiNode> = sequence {
         yield(this@UiNode)

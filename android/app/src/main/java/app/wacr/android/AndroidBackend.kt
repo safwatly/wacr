@@ -21,8 +21,11 @@ import app.wacr.core.ConversationParser
 import app.wacr.core.Payload
 import app.wacr.core.ReadMore
 import app.wacr.core.ReadOpen
+import app.wacr.core.ScreenBox
 import app.wacr.core.ScreenGate
 import app.wacr.core.ScreenProbe
+import app.wacr.core.ShareReveal
+import app.wacr.core.ShareSheet
 import app.wacr.core.Target
 import app.wacr.core.TickParser
 import app.wacr.core.UiNode
@@ -427,11 +430,32 @@ class AndroidBackend(
             armed = true
             if (!tapShare(svc, pkg)) return fromFolderOr(out, pkg, bubble, "share_unavailable")
             var tappedUs = false
+            var reveals = 0
+            var misses = 0
+            var handleTapped = false
+            var expandTapped = false
+            val screen = screenBox()
+            val rtl = ctx.resources.configuration.layoutDirection == android.view.View.LAYOUT_DIRECTION_RTL
             waitFor(10_000) {
                 if (VoiceInbox.peek() != null) return@waitFor true
-                val xy = findWacr(svc, pkg) ?: return@waitFor null
-                if (!tappedUs) tappedUs = tapPoint(svc, xy)
-                if (VoiceInbox.peek() != null) true else null
+                // If the chooser flipped to the Work profile tab, go back to Personal before tapping.
+                val wrongProfile = personalTabNeeded(svc, screen)
+                val xy = if (wrongProfile) null else findWacr(svc, pkg, screen)
+                if (xy != null) {
+                    if (!tappedUs) tappedUs = tapPoint(svc, xy)
+                    return@waitFor if (VoiceInbox.peek() != null) true else null
+                }
+                misses++
+                if (misses >= 2 && reveals < ShareSheet.MAX_REVEALS) {
+                    val revealed = revealShare(svc, pkg, screen, rtl, reveals, handleTapped, expandTapped)
+                    if (revealed != null) {
+                        reveals++
+                        if (revealed is ShareReveal.Tap && revealed.handle) handleTapped = true
+                        if (revealed is ShareReveal.Tap && !revealed.handle && !revealed.profile) expandTapped = true
+                        pause(350)
+                    }
+                }
+                null
             }
             val got = if (VoiceInbox.peek() != null || tappedUs) VoiceInbox.await(8_000) else null
             if (got != null) return audioOut(out, got.first, got.second, "share")
@@ -480,20 +504,56 @@ class AndroidBackend(
         return center(hit)
     }
 
+    /** The share sheet has Personal/Work tabs and the Work tab is selected. */
+    private fun personalTabNeeded(svc: WaAccessibilityService, screen: ScreenBox): Boolean {
+        val (_, root) = svc.shareSurface()
+        if (root == null) return false
+        return ShareSheet.needsPersonalTab(root, screen)
+    }
+
     /** The wacr row in the share sheet. A chat bubble whose text is "wacr" is not a target. */
-    private fun findWacr(svc: WaAccessibilityService, pkg: String): Pair<Int, Int>? {
-        val root = svc.snapshot() ?: return null
-        val inWa = svc.rootPackage() == pkg
-        val hit = root.walk().firstOrNull { n ->
-            if (n.shortId == "message_text" || n.shortId == "entry" || n.shortId == "conversation_contact_name") {
-                return@firstOrNull false
-            }
-            val named = ActionLabels.norm(n.text) == "wacr" || ActionLabels.norm(n.desc) == "wacr"
-            if (!named || n.right <= n.left || n.bottom <= n.top) return@firstOrNull false
-            if (!inWa) return@firstOrNull true
-            n.clickable || "share" in n.shortId || "app" in n.shortId
-        } ?: return null
+    private fun findWacr(svc: WaAccessibilityService, pkg: String, screen: ScreenBox): Pair<Int, Int>? {
+        val (rootPkg, root) = svc.shareSurface()
+        if (root == null) return null
+        val inWa = rootPkg == pkg
+        val hit = ShareSheet.visibleTarget(root, inWa, screen) ?: return null
         return center(hit)
+    }
+
+    /**
+     * Expand or scroll a collapsed share sheet so wacr can come into view.
+     * Only runs when WhatsApp is not the share surface. Never taps another app or Send.
+     */
+    private fun revealShare(
+        svc: WaAccessibilityService,
+        pkg: String,
+        screen: ScreenBox,
+        rtl: Boolean,
+        attempt: Int,
+        handleTapped: Boolean,
+        expandTapped: Boolean,
+    ): ShareReveal? {
+        val (rootPkg, root) = svc.shareSurface()
+        if (root == null || !ShareSheet.canReveal(rootPkg, pkg)) return null
+        val plan = ShareSheet.planReveal(
+            root, screen, attempt, rtl,
+            inWhatsApp = rootPkg == pkg,
+            handleTapped = handleTapped,
+            expandTapped = expandTapped,
+        ) ?: return null
+        val ok = when (plan) {
+            ShareReveal.Accessibility -> svc.revealShareSheet() || svc.swipeShare(
+                screen.width / 2, screen.height * 4 / 5, screen.width / 2, screen.height / 3,
+            )
+            is ShareReveal.Tap -> svc.tapAt(plan.x, plan.y)
+            is ShareReveal.Swipe -> svc.revealShareSheet() || svc.swipeShare(plan.x1, plan.y1, plan.x2, plan.y2)
+        }
+        return if (ok) plan else null
+    }
+
+    private fun screenBox(): ScreenBox {
+        val dm = ctx.resources.displayMetrics
+        return ScreenBox(dm.widthPixels, dm.heightPixels)
     }
 
     private fun center(n: UiNode) = (n.left + n.right) / 2 to (n.top + n.bottom) / 2

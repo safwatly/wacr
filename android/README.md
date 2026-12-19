@@ -93,7 +93,11 @@ a group key with no phone number returns `number_unknown` and does not open What
 `GET /voice_note` opens the chat the same way and checks it with the same `verified_by` rules. It long-presses
 the voice bubble (index 0 is the newest on screen; `time` keeps only bubbles showing that clock time), taps
 **Share**, and never taps **Forward** or **Send**. The share sheet must target wacr, which has an
-`ACTION_SEND` filter for `audio/*`. wacr copies that `content://` stream into its cache and answers with the
+`ACTION_SEND` filter for `audio/*`. If the sheet opens collapsed and wacr is below the fold, wacr expands
+or scrolls that sheet (stock Android and MIUI/OEM) until the wacr row is on screen, then taps only that
+row. Sideways swipes are used only when the sheet has no Personal/Work tabs, so a work-profile pager is
+not flipped. Expand and scroll are bounded; if wacr is still missing after that, the call fails with
+`share_unavailable`. wacr copies that `content://` stream into its cache and answers with the
 bytes (`audio/ogg`, or whatever type WhatsApp sent) plus `X-Wacr-Time`, `X-Wacr-Duration`, `X-Wacr-Title`,
 `X-Wacr-Verified-By`, `X-Wacr-Source` (`share`), `X-Wacr-Contact`, and `Content-Disposition`. A share that arrives when no voice-note call is waiting
 is ignored. If Share is not offered, or wacr is not in the sheet, and the process can already read
@@ -187,7 +191,7 @@ Regenerating the API token does not update a relay that is already running; poll
 - **No picker tapping.** If WhatsApp shows a contact picker for a PDF instead of the chat, wacr stops
   and reports `no_send_button_or_picker_shown`. It never taps through lists.
 - The accessibility service only acts when the API asks. Position taps stay inside WhatsApp, except the
-  one tap on the wacr row of the share sheet during `/voice_note`.
+  share-sheet work during `/voice_note`: expand or scroll that sheet if needed, then one tap on the wacr row.
 - No numbers, hosts, keys or tokens are in the code. Settings live in the app's private storage.
 - Automating WhatsApp may break its terms of service. Use it on your own account, at your own risk.
 
@@ -214,4 +218,4 @@ Regenerating the API token does not update a relay that is already running; poll
 Message actions and `/voice_note` need the accessibility service flag canPerformGestures (long-press and
 position taps). It is declared in the service config and only used when the API asks, never in the background.
 The service is not limited to the WhatsApp package, so it can see the share sheet; it still refuses to tap
-any other app except the wacr target of that sheet.
+any other app except the wacr target of that sheet. A collapsed sheet may be expanded or scrolled first.

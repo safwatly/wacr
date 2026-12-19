@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="a11y_description">wacr reads the WhatsApp screen and taps only when your own local API asks it to. A voice-note request may also tap wacr in the share sheet. It never acts during a call.</string>
+    <string name="a11y_description">wacr reads the WhatsApp screen and taps only when your own local API asks it to. A voice-note request may expand or scroll the share sheet and tap wacr there. It never acts during a call.</string>
 
     <string name="verdict_ready">Ready</string>
     <string name="verdict_blocked">Blocked</string>
