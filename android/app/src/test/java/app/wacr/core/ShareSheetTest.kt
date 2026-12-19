@@ -21,6 +21,8 @@ class ShareSheetTest {
         clickable: Boolean = false,
         visible: Boolean = true,
         scrollable: Boolean = false,
+        selected: Boolean = false,
+        className: String = "",
         vararg kids: UiNode,
     ) = UiNode(
         id = id,
@@ -34,6 +36,8 @@ class ShareSheetTest {
         right = right,
         scrollable = scrollable,
         visible = visible,
+        selected = selected,
+        className = className,
     )
 
     private fun app(label: String, left: Int, top: Int, visible: Boolean = true) = n(
@@ -199,5 +203,93 @@ class ShareSheetTest {
         assertFalse(tap.handle)
         assertEquals(920, tap.x)
         assertEquals(1250, tap.y)
+    }
+
+    private fun tab(label: String, left: Int, selected: Boolean) = n(
+        text = label, top = 1100, bottom = 1200, left = left, right = left + 300, clickable = true, selected = selected,
+    )
+
+    /** Chooser with Personal/Work tabs in a profile_pager; wacr is hidden below the fold. */
+    private fun profiledSheet(personalSelected: Boolean, wacrLeft: Int = 440, wacrVisible: Boolean = false) = n(
+        id = "android:id/contentPanel", top = 1000, bottom = 1920, left = 0, right = 1080,
+        kids = arrayOf(
+            n(
+                id = "android:id/profile_tabs", top = 1100, bottom = 1200, left = 0, right = 1080,
+                kids = arrayOf(tab("Personal", 100, personalSelected), tab("Work", 600, !personalSelected)),
+            ),
+            n(
+                id = "android:id/profile_pager", className = "androidx.viewpager.widget.ViewPager",
+                top = 1200, bottom = 1920, left = 0, right = 1080, scrollable = true,
+                kids = arrayOf(
+                    n(
+                        id = "android:id/resolver_list", top = 1200, bottom = 1920, left = 0, right = 1080, scrollable = true,
+                        kids = arrayOf(
+                            app("Drive", 40, 1300),
+                            app("Files", 240, 1300),
+                            app("wacr", wacrLeft, 1300, visible = wacrVisible),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    private fun isSideways(p: ShareReveal?) = p is ShareReveal.Swipe && p.y1 == p.y2 && p.x1 != p.x2
+
+    @Test fun profileTabsAreDetected() {
+        assertTrue(ShareSheet.hasProfileTabs(profiledSheet(personalSelected = true)))
+        val plain = n(kids = arrayOf(app("Drive", 40, 1500), app("wacr", 240, 1500)))
+        assertFalse(ShareSheet.hasProfileTabs(plain))
+    }
+
+    @Test fun profiledSheetNeverPlansSidewaysSwipe() {
+        val sheet = profiledSheet(personalSelected = true)
+        for (attempt in 0 until ShareSheet.MAX_REVEALS) {
+            val plan = ShareSheet.planReveal(sheet, screen, attempt, handleTapped = true, expandTapped = true)
+            assertFalse("attempt $attempt planned $plan", isSideways(plan))
+        }
+        for (rtl in listOf(false, true)) {
+            for (attempt in 0 until ShareSheet.MAX_REVEALS) {
+                val plan = ShareSheet.planReveal(sheet, screen, attempt, rtl = rtl, handleTapped = true, expandTapped = true)
+                assertFalse("rtl=$rtl attempt $attempt planned $plan", isSideways(plan))
+            }
+        }
+    }
+
+    @Test fun profiledSheetUsesVerticalScrollOrExpand() {
+        val sheet = profiledSheet(personalSelected = true)
+        val plan = ShareSheet.planReveal(sheet, screen, attempt = 1, handleTapped = true, expandTapped = true)
+        assertTrue(plan is ShareReveal.Swipe)
+        plan as ShareReveal.Swipe
+        assertEquals(plan.x1, plan.x2)
+        assertTrue(plan.y1 > plan.y2)
+        assertFalse(isSideways(ShareSheet.planReveal(sheet, screen, attempt = 5, handleTapped = true, expandTapped = true)))
+    }
+
+    @Test fun wacrOffscreenToTheRightInProfiledSheetDoesNotSwipeSideways() {
+        val sheet = profiledSheet(personalSelected = true, wacrLeft = 1200)
+        val plan = ShareSheet.planReveal(sheet, screen, attempt = 0)
+        assertNotNull(plan)
+        assertFalse(isSideways(plan))
+    }
+
+    @Test fun workTabSelectedTapsPersonalTab() {
+        val sheet = profiledSheet(personalSelected = false)
+        assertTrue(ShareSheet.needsPersonalTab(sheet, screen))
+        val plan = ShareSheet.planReveal(sheet, screen, attempt = 2)
+        assertTrue(plan is ShareReveal.Tap)
+        plan as ShareReveal.Tap
+        assertTrue(plan.profile)
+        assertEquals(250, plan.x)
+        assertEquals(1150, plan.y)
+        assertFalse(ShareSheet.needsPersonalTab(profiledSheet(personalSelected = true), screen))
+    }
+
+    @Test fun horizontalPagersAreSkippedByScroll() {
+        assertTrue(ShareSheet.isHorizontalPager("android:id/profile_pager", ""))
+        assertTrue(ShareSheet.isHorizontalPager("", "androidx.viewpager.widget.ViewPager"))
+        assertTrue(ShareSheet.isHorizontalPager("", "androidx.viewpager2.widget.ViewPager2"))
+        assertFalse(ShareSheet.isHorizontalPager("android:id/resolver_list", "android.widget.ListView"))
+        assertFalse(ShareSheet.isHorizontalPager("android:id/resolver_grid", "android.widget.GridView"))
     }
 }

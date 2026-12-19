@@ -7,7 +7,7 @@ data class ScreenBox(val width: Int, val height: Int)
 sealed class ShareReveal {
     /** Ask the share window to expand or scroll through accessibility actions. */
     object Accessibility : ShareReveal()
-    data class Tap(val x: Int, val y: Int, val handle: Boolean) : ShareReveal()
+    data class Tap(val x: Int, val y: Int, val handle: Boolean, val profile: Boolean = false) : ShareReveal()
     data class Swipe(val x1: Int, val y1: Int, val x2: Int, val y2: Int) : ShareReveal()
 }
 
@@ -29,6 +29,10 @@ object ShareSheet {
         "expand", "show more", "see all", "all apps", "more apps",
         "عرض المزيد", "عرض الكل", "كل التطبيقات",
     )
+    private val PROFILE_PAGER_IDS = setOf("profile_pager", "profile_viewpager", "profile_tabs")
+    private val PERSONAL_LABELS = setOf("personal", "شخصي")
+    private val WORK_LABELS = setOf("work", "العمل", "عمل")
+
     private val HANDLE_LABELS = setOf(
         "drag handle", "drag", "expand", "expand share sheet",
         "مقبض السحب",
@@ -72,19 +76,21 @@ object ShareSheet {
     ): ShareReveal? {
         if (attempt < 0 || attempt >= MAX_REVEALS) return null
         if (screen.width <= 0 || screen.height <= 0) return null
+        val profiled = hasProfileTabs(root)
+        if (profiled) personalTabTap(root, screen)?.let { return it }
         hiddenTarget(root, inWhatsApp, screen)?.let { hidden ->
-            return revealToward(root, hidden, screen, rtl, attempt)
+            return revealToward(root, hidden, screen, rtl, attempt, allowSide = !profiled)
         }
         if (!handleTapped) handleTap(root, screen)?.let { return it }
         if (!expandTapped) expandTap(root, screen)?.let { return it }
         return when (attempt) {
             0 -> ShareReveal.Accessibility
             1 -> swipeUp(root, screen)
-            2 -> swipeSide(root, screen, rtl)
+            2 -> if (profiled) swipeUp(root, screen) else swipeSide(root, screen, rtl)
             3 -> ShareReveal.Accessibility
             4 -> swipeUp(root, screen)
-            5 -> swipeSide(root, screen, rtl, reverse = true)
-            6 -> swipeSide(root, screen, rtl)
+            5 -> if (profiled) ShareReveal.Accessibility else swipeSide(root, screen, rtl, reverse = true)
+            6 -> if (profiled) swipeUp(root, screen) else swipeSide(root, screen, rtl)
             else -> swipeUp(root, screen)
         }
     }
@@ -116,15 +122,58 @@ object ShareSheet {
         screen: ScreenBox,
         rtl: Boolean,
         attempt: Int,
+        allowSide: Boolean = true,
     ): ShareReveal {
         val cx = (hidden.left + hidden.right) / 2
-        if (cx >= screen.width || hidden.right > screen.width) {
+        if (allowSide && (cx >= screen.width || hidden.right > screen.width)) {
             return swipeSide(root, screen, rtl)
         }
-        if (cx < 0 || hidden.left < 0) {
+        if (allowSide && (cx < 0 || hidden.left < 0)) {
             return swipeSide(root, screen, rtl, reverse = true)
         }
         return if (attempt % 2 == 0) ShareReveal.Accessibility else swipeUp(root, screen)
+    }
+
+    private fun labelOf(n: UiNode): String = ActionLabels.norm(n.text).ifEmpty { ActionLabels.norm(n.desc) }
+
+    private fun isPersonalTab(n: UiNode): Boolean =
+        labelOf(n) in PERSONAL_LABELS || ActionLabels.norm(n.desc).substringBefore(",").trim() in PERSONAL_LABELS
+
+    private fun isWorkTab(n: UiNode): Boolean =
+        labelOf(n) in WORK_LABELS || ActionLabels.norm(n.desc).substringBefore(",").trim() in WORK_LABELS
+
+    /** The chooser shows Personal/Work profile tabs (a work profile exists on this phone). */
+    fun hasProfileTabs(root: UiNode): Boolean {
+        if (root.walk().any { it.shortId in PROFILE_PAGER_IDS }) return true
+        val nodes = root.walk().toList()
+        return nodes.any { isPersonalTab(it) } && nodes.any { isWorkTab(it) }
+    }
+
+    /**
+     * When profile tabs exist and Personal is not the selected one, tap Personal so the sheet
+     * shows the profile wacr runs in. Returns null when Personal is already selected.
+     */
+    fun personalTabTap(root: UiNode, screen: ScreenBox): ShareReveal.Tap? {
+        if (!hasProfileTabs(root)) return null
+        val tabs = root.walk().filter { isPersonalTab(it) && onScreen(it, screen) }.toList()
+        if (tabs.isEmpty()) return null
+        if (tabs.any { it.selected }) return null
+        // Only switch back when the Work tab is known to be selected. If the tabs do not report
+        // selection, leave them alone: with no sideways swipes the sheet stays on Personal.
+        if (root.walk().none { isWorkTab(it) && it.selected }) return null
+        val hit = tabs.first()
+        return ShareReveal.Tap((hit.left + hit.right) / 2, (hit.top + hit.bottom) / 2, handle = false, profile = true)
+    }
+
+    /** True when profile tabs exist and Personal is not selected: do not tap a wacr row yet. */
+    fun needsPersonalTab(root: UiNode, screen: ScreenBox): Boolean = personalTabTap(root, screen) != null
+
+    /** Horizontal pagers must never receive scroll actions; they page between profiles. */
+    fun isHorizontalPager(id: String, className: String): Boolean {
+        val short = id.substringAfter(":id/", id).lowercase()
+        val cls = className.lowercase()
+        if (short in PROFILE_PAGER_IDS || "pager" in short || "profile" in short) return true
+        return "viewpager" in cls || "pager" in cls
     }
 
     private fun handleTap(root: UiNode, screen: ScreenBox): ShareReveal.Tap? {

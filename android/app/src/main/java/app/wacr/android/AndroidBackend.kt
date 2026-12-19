@@ -438,7 +438,9 @@ class AndroidBackend(
             val rtl = ctx.resources.configuration.layoutDirection == android.view.View.LAYOUT_DIRECTION_RTL
             waitFor(10_000) {
                 if (VoiceInbox.peek() != null) return@waitFor true
-                val xy = findWacr(svc, pkg, screen)
+                // If the chooser flipped to the Work profile tab, go back to Personal before tapping.
+                val wrongProfile = personalTabNeeded(svc, screen)
+                val xy = if (wrongProfile) null else findWacr(svc, pkg, screen)
                 if (xy != null) {
                     if (!tappedUs) tappedUs = tapPoint(svc, xy)
                     return@waitFor if (VoiceInbox.peek() != null) true else null
@@ -449,7 +451,7 @@ class AndroidBackend(
                     if (revealed != null) {
                         reveals++
                         if (revealed is ShareReveal.Tap && revealed.handle) handleTapped = true
-                        if (revealed is ShareReveal.Tap && !revealed.handle) expandTapped = true
+                        if (revealed is ShareReveal.Tap && !revealed.handle && !revealed.profile) expandTapped = true
                         pause(350)
                     }
                 }
@@ -500,6 +502,13 @@ class AndroidBackend(
             more && n.right > n.left && n.bottom > n.top
         } ?: return null
         return center(hit)
+    }
+
+    /** The share sheet has Personal/Work tabs and the Work tab is selected. */
+    private fun personalTabNeeded(svc: WaAccessibilityService, screen: ScreenBox): Boolean {
+        val (_, root) = svc.shareSurface()
+        if (root == null) return false
+        return ShareSheet.needsPersonalTab(root, screen)
     }
 
     /** The wacr row in the share sheet. A chat bubble whose text is "wacr" is not a target. */

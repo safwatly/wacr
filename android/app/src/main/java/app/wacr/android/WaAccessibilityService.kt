@@ -52,7 +52,13 @@ class WaAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun convert(n: AccessibilityNodeInfo, depth: Int, count: IntArray, max: Int): UiNode {
+    private fun convert(
+        n: AccessibilityNodeInfo,
+        depth: Int,
+        count: IntArray,
+        max: Int,
+        parentSelected: Boolean = false,
+    ): UiNode {
         count[0]++
         val r = Rect()
         n.getBoundsInScreen(r)
@@ -62,7 +68,7 @@ class WaAccessibilityService : AccessibilityService() {
                 if (count[0] >= max) break
                 val c = n.getChild(i) ?: continue
                 try {
-                    kids.add(convert(c, depth + 1, count, max))
+                    kids.add(convert(c, depth + 1, count, max, parentSelected || n.isSelected || n.isChecked))
                 } finally {
                     recycleQuietly(c)
                 }
@@ -80,6 +86,8 @@ class WaAccessibilityService : AccessibilityService() {
             right = r.right,
             scrollable = n.isScrollable,
             visible = n.isVisibleToUser,
+            selected = parentSelected || n.isSelected || n.isChecked,
+            className = n.className?.toString().orEmpty(),
         )
     }
 
@@ -317,13 +325,37 @@ class WaAccessibilityService : AccessibilityService() {
                 score
             }
             for (n in ranked) {
+                // Never scroll the Personal/Work profile pager or any horizontal pager.
+                if (ShareSheet.isHorizontalPager(n.viewIdResourceName.orEmpty(), n.className?.toString().orEmpty())) continue
                 if (n.performAction(AccessibilityNodeInfo.ACTION_EXPAND)) return true
-                if (n.isScrollable && n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) return true
+                if (n.isScrollable && !scrollsHorizontally(n) &&
+                    n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                ) return true
             }
             return false
         } finally {
             obtained.forEach { recycleQuietly(it) }
         }
+    }
+
+    /** A scrollable whose items sit side by side (a row or pager) rather than stacked vertically. */
+    private fun scrollsHorizontally(n: AccessibilityNodeInfo): Boolean {
+        val info = n.collectionInfo
+        if (info != null && info.columnCount > 1 && info.rowCount <= 1) return true
+        val rects = ArrayList<android.graphics.Rect>()
+        for (i in 0 until minOf(n.childCount, 12)) {
+            val c = n.getChild(i) ?: continue
+            try {
+                val r = android.graphics.Rect()
+                c.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) rects.add(r)
+            } finally {
+                recycleQuietly(c)
+            }
+        }
+        if (rects.size < 2) return false
+        val sameRow = rects.zipWithNext().all { (a, b) -> a.top < b.bottom && b.top < a.bottom && (a.left != b.left) }
+        return sameRow
     }
 
     fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
